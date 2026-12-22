@@ -1,0 +1,10 @@
+# build output
+/target
+
+# local test screenshots and sample files
+/shots
+
+# notes used while building the app (not part of the program)
+MECHANICS.md
+mechanics.json
+*.rs.txt
