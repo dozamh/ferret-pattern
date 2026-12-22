@@ -71,3 +71,7 @@ cargo run --release -- --sample tote      # also: beanie, sleeve, pillow
 ```sh
 cargo test
 ```
+
+## License
+
+[MIT](LICENSE)

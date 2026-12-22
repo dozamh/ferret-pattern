@@ -3,6 +3,7 @@ name = "ferret-pattern"
 version = "0.1.0"
 edition = "2021"
 description = "Ferret Pattern: unfold 3D models into true-size sewing patterns for fabric"
+license = "MIT"
 readme = "README.md"
 keywords = ["sewing", "pattern", "unwrap", "3d", "fabric"]
 categories = ["graphics"]
