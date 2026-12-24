@@ -16,23 +16,59 @@ Navigation and editing follow Blender's habits, so it should feel familiar if yo
 
 - **Real-size unfolding**: each piece keeps the surface area it covers on the model; a colour
   map shows where the fabric would stretch or squeeze.
-- **Seams in 3D**: click, Shift-click a shortest path, Alt-click or triple-click a loop, paint
-  with the Seam tool, auto seams by angle, and mirrored cutting across X, Y or Z.
-  Live unwrap updates the pattern while you cut.
+- **Seams drawn on the surface**: draw a seam exactly where you want it, freehand or point by
+  point. It lies on the surface, not on the mesh edges, so the topology of the model does not
+  matter. Drag a line, its points or its handles afterwards and the pattern follows. *Ring*
+  cuts all the way around a part with one stroke, and
+  Mirror cuts both sides at once. A line that starts or ends on the end of another one becomes
+  part of it. The center line of the model shows when the mouse is near it, and lines snap to it. *Suggest seams* gives a starting point to edit.
+- **Marking and relief seams**: tag a seam as *Marking* (eyes, patches, colour changes) or as
+  *Relief* (a cut that only lets the piece lie flat, with its own seam allowance). They still
+  cut like any seam. The *Seams* button over the 3D view hides the rest, so only the markings
+  show. Lines drawn while the stretch colours are on become relief seams.
+- **Parts of a line**: click a picked line again to pick only the stretch between two of its points
+  or crossings (Shift click adds more), then tag or delete just that part. Right click a line to
+  split it into two lines at a point, at a crossing or anywhere else.
+- **Mirror**: one button at the bottom of the tool shelf. While it is on, lines, fabrics and
+  grain change on both sides of the model; turn it off to work on one side only.
+- **Point tool**: point at the model and see the same place on the flat pieces, or the other way
+  around. Click to leave the point there.
+- **Overlap warning**: where a flat piece would cover itself the part turns red, with a warning.
+- **Only your lines cut**: a model is unwrapped as it is, and every line you draw cuts it. Switch
+  on *Add opening seams where a piece can't lie flat* (Unwrap menu) if you want help with that.
+  *Don't cut here* keeps a line as a guide on the pieces and in the exports.
+- **Pieces from photos**: photograph paper patterns next to a size reference and send them, at
+  true size and with their arrows and match marks, straight to the 2D view to plan how much
+  fabric they need. No 3D model needed (Windows; see below).
 - **Fabrics**: every fabric has its colour, seam allowance, selvage margin, notes and its own canvas
   in meters, yards, an exact piece of fabric you own, or printer paper.
-- **Layout**: automatic packing, drag and rotate pieces by hand, pieces never overlap,
-  grain direction per piece, flip (mirror) per piece or automatically per fabric.
+- **Layout**: tight packing (all fabrics, or one with its *Pack* button): pieces lie in each
+  other's curves, notches and holes and may touch. It looks for a few seconds in the background
+  and never makes your own layout longer; *Best fit* lets pieces without a set grain turn. Also pins for pieces that
+  must stay where they are, drag and rotate pieces by hand, pieces never overlap,
+  grain direction per piece (type it, or drag across the piece on the model with the Grain
+  tool). Grain lines show only on the pieces where you set the grain. A piece cut in two passes
+  its grain on to both parts. Flip (mirror) per piece or automatically per fabric.
+- **Fur preview**: give a fabric a pile (Bare, 1.5, 4, 6 cm or your own length, density,
+  structure and bend) and see the strands on the model, lying along each piece's grain, in soft
+  ambient light.
+- **Fabric colours in the tool shelf**: select a piece and click a colour to cut it from that
+  fabric; *+* adds a fabric from a colour.
 - **Printing at home**: lay a pattern on A4 / Letter / A3 / … sheets. Big pieces are split
-  across sheets with matching marks so the sheets tape together; export one SVG per sheet.
+  across sheets with matching marks so the sheets tape together. Set your printer's safe zone
+  and calibration (print the test page and measure it), check the print preview, and export
+  every sheet in one PDF (crosshair corners, 50 mm scale check bar) or one SVG per sheet.
 - **Matching seam letters** on the model and on the pattern, side lengths and piece sizes
   (with and without seam allowance), and a list of the seams to sew.
 - **Geometry**: subdivide (smooth or simple) and go back down while keeping seams; set the
   model's size by its bounding box.
-- **Export**: SVG (true size), per-sheet SVG for printers, DXF, and OBJ with the pattern as UVs.
+- **Export**: SVG (true size), one PDF or one SVG per sheet for printers, DXF, and OBJ with the pattern as UVs.
+- The app asks before it closes or opens something else over work that is not saved.
 - Projects save to `.fpat` files (plain text). 300 undo steps.
 
 ![Pieces cut from two fabrics, one of them tiled on printer sheets](docs/screenshot-paper.png)
+
+![Seams drawn freely on the model: a coloured marking and a cut-out piece](docs/screenshot-lines.png)
 
 ## Build
 
@@ -58,19 +94,52 @@ cargo run --release -- --sample tote      # also: beanie, sleeve, pillow
 
 | Where | Action |
 | --- | --- |
-| 3D view | left drag on empty space: orbit · left drag on the model: box select · right drag: pan · wheel: zoom |
-| 3D view | click edge · Shift click: path · Ctrl click: add/remove · Alt click or triple click: loop |
-| 3D view | Ctrl E: seam menu · Tab: edges / pieces · U: unwrap menu · numpad 1/3/7: views · Home: frame all |
+| 3D view | left drag on empty space or Alt drag anywhere: orbit · right drag: pan · wheel: zoom |
+| 3D view | always on the left, and K: *Draw*: drag to draw freehand (Shift: straight line), or click points (Shift click: corner) · *Line*: drag a straight line, or straight between clicks · *Ring*: drag across a part to cut all the way around (Shift: straight) |
+| 3D view | start on the open end of a line to go on with it · drag an end onto another end to join them |
+| 3D view | while drawing: click the first point to close · Enter or double click: finish · Backspace: undo a point · Esc: cancel · Ctrl: no snapping |
+| 3D view | **Select (V)**: drag a line, its points or its blue handles (Shift: the handle snaps to the center line or another line) · double click: add a point · Delete: remove · right click: more |
+| 3D view | Grain tool: drag across a piece to set its grain and fur direction (snaps to the center line, Ctrl: no snapping) · ≋ Fur: fur preview |
+| Both views | Point tool (P): the same place in both views · click: leave the point · Esc: remove it |
+| 3D view | U: unwrap menu · numpad 1/3/7: views · Home: frame all |
 | 2D view | drag a piece to move it · left drag on empty space: box select · right drag: pan |
 | 2D view | G move · R rotate · Ctrl M mirror · Ctrl P pack |
+| 2D view | right click, or the pin on a piece's card: pin it, so packing leaves it where it is |
+| 2D view | Delete removes picked photo pieces · right click: copy them, or copy them mirrored |
 | Pieces | F2 rename · F3 fabric · F4 direction |
-| Anywhere | Ctrl Z / Ctrl Shift Z undo/redo · Ctrl S save · N sidebar · T tools |
+| Anywhere | Ctrl N new project · Ctrl O open · Ctrl Z / Ctrl Shift Z undo/redo · Ctrl S save · N sidebar · T tools |
+
+## Pieces from photos
+
+**Capture ▸ From photos…** opens Ferret Capture in its own window. Open or drop your photos,
+calibrate them (it explains how), check the outlines and the arrows and ticks it found, then
+press **Send to Ferret Pattern**. The pieces are packed on the fabric, each turned so that its
+arrow runs up the fabric. Send again after a change: pieces you already placed are updated
+where they lie. If the paper outline already has its seam allowance, tick **Outline is the cut
+line** in the Pieces tab.
+
+Closing Ferret Pattern closes Ferret Capture too. If it has work that you did not send or save,
+it asks first: send it, save it as a session, or let it go.
+
+The window is a separate Windows program in [capture](capture). Build it once with 64-bit
+Python 3.12:
+
+```powershell
+cd capture
+python -m pip install -r requirements.txt
+./build.ps1
+```
+
+This makes `capture/Ferret Capture`. To hand the app to someone, put that folder beside
+`ferret-pattern.exe`. A JSON exported from Capture opens with **File ▸ Open** too.
 
 ## Tests
 
 ```sh
 cargo test
 ```
+
+In `capture`: `python tests.py`, `test_auto.py`, `test_batch.py`, `test_marks.py`, `test_link.py`.
 
 ## License
 

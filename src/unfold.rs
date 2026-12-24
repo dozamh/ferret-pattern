@@ -1,6 +1,7 @@
 //! Islands, automatic cuts, flattening (conformal start + length-keeping optimize),
 //! real-space scaling and stretch measurement. See MECHANICS.md for the sources.
 
+use crate::solve;
 use crate::mesh::{self, Mesh, V3};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 
@@ -33,13 +34,167 @@ pub struct Island {
     pub fabric: usize,
     /// seam allowance of this piece's fabric, cm (None = the layout default)
     pub allow: Option<f64>,
+    /// boundary half-edges (local a, local b) that are relief seams, sorted, and their own
+    /// seam allowance
+    pub relief: Vec<(usize, usize)>,
+    pub relief_allow: f64,
+    /// packing leaves this piece where it is
+    pub pin: bool,
     /// placement (angle, offset) of the paper copy, when its fabric shows one
     pub paper: Option<(f64, V2)>,
+    /// the fabric grain as a direction on the model (set with the Grain tool); the piece's
+    /// direction on the fabric follows it every time the piece is unwrapped again
+    pub grain3: Option<V3>,
+    /// where on the model that direction was drawn: it is read there, not over the whole piece
+    pub grain_at: Option<V3>,
+    /// the person set the grain of this piece. Until then it has an automatic direction for the
+    /// layout, and no grain line is shown or printed
+    pub grain: bool,
+    /// a piece from a photo: it has no triangles on the model (`tris` and `vert_global` are empty).
+    /// These come after the pieces of the model in the list.
+    pub scan: Option<Box<crate::scan::Scan>>,
 }
 
 impl Island {
+    /// The triangle of the piece (local number) nearest to a place on the model, and the weights
+    /// of its corners there. `None`: the middle of the piece.
+    pub fn spot(&self, m: &Mesh, at: Option<V3>) -> Option<(usize, [f64; 3])> {
+        let at = at.unwrap_or_else(|| {
+            let (mut c, mut w) = ([0.0; 3], 0.0);
+            for &t in &self.tris {
+                let tc = m.tris[t].iter().fold([0.0; 3], |s, &v| mesh::add(s, mesh::scale(m.pos[v], 1.0 / 3.0)));
+                c = mesh::add(c, mesh::scale(tc, m.tri_area[t]));
+                w += m.tri_area[t];
+            }
+            mesh::scale(c, 1.0 / w.max(1e-30))
+        });
+        let mut best: Option<(f64, usize, [f64; 3])> = None;
+        for (lt, &t) in self.tris.iter().enumerate() {
+            let p = m.tris[t].map(|v| m.pos[v]);
+            let w = crate::surface::closest_bary(at, p[0], p[1], p[2]);
+            let q = (0..3).fold([0.0; 3], |s, k| mesh::add(s, mesh::scale(p[k], w[k])));
+            let d = mesh::len(mesh::sub(q, at));
+            if best.as_ref().is_none_or(|b| d < b.0) {
+                best = Some((d, lt, w));
+            }
+        }
+        best.map(|b| (b.1, b.2))
+    }
+
+    /// Piece angle (degrees) that makes the surface direction `g` run up the fabric (+Y). It is
+    /// read around `at`: far from there, on a piece that wraps around the model, the same
+    /// direction in space runs another way on the fabric.
+    pub fn angle_for_grain(&self, m: &Mesh, g: V3, at: Option<V3>) -> Option<f64> {
+        self.angle_for(m, at, &|_| Some(g))
+    }
+
+    /// Direction on the surface of triangle lt of the piece that runs up the fabric.
+    pub fn up_on(&self, m: &Mesh, lt: usize) -> Option<V3> {
+        let c = self.corner.get(lt)?;
+        let w = c.map(|v| self.world_uv(v));
+        let e1 = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+        let e2 = [w[2][0] - w[0][0], w[2][1] - w[0][1]];
+        let det = e1[0] * e2[1] - e1[1] * e2[0];
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let (a, b) = (-e2[0] / det, e1[0] / det);
+        let tv = m.tris.get(*self.tris.get(lt)?)?;
+        let p0 = m.pos[tv[0]];
+        let d = mesh::add(mesh::scale(mesh::sub(m.pos[tv[1]], p0), a), mesh::scale(mesh::sub(m.pos[tv[2]], p0), b));
+        (mesh::len(d) > 1e-12).then(|| mesh::norm(d))
+    }
+
+    /// A place of the model as this piece has it: how far it is from the piece.
+    pub fn gap_to(&self, m: &Mesh, at: V3) -> f64 {
+        let Some((lt, w)) = self.spot(m, Some(at)) else { return f64::MAX };
+        mesh::len(mesh::sub(self.on_model(m, lt, w), at))
+    }
+
+    pub fn on_model(&self, m: &Mesh, lt: usize, w: [f64; 3]) -> V3 {
+        let tv = m.tris[self.tris[lt]];
+        (0..3).fold([0.0; 3], |s, k| mesh::add(s, mesh::scale(m.pos[tv[k]], w[k])))
+    }
+
+    /// The same for a direction that differs from triangle to triangle: `dir` gives it for each
+    /// triangle of the model.
+    pub fn angle_for(&self, m: &Mesh, at: Option<V3>, dir: &dyn Fn(usize) -> Option<V3>) -> Option<f64> {
+        let near = match at {
+            Some(_) => {
+                let (lt, w) = self.spot(m, at)?;
+                let p = m.tris[self.tris[lt]].map(|v| m.pos[v]);
+                Some(((0..3).fold([0.0; 3], |s, k| mesh::add(s, mesh::scale(p[k], w[k]))), lt))
+            }
+            None => None,
+        };
+        let r = (self.area3d.max(0.0).sqrt() * 0.06).max(1e-9);
+        let mut sum = [0.0f64; 2];
+        for (lt, &t) in self.tris.iter().enumerate() {
+            let Some(g) = dir(t) else { continue };
+            let c = self.corner[lt];
+            let tv = m.tris[t];
+            let p0 = m.pos[tv[0]];
+            let e1 = mesh::sub(m.pos[tv[1]], p0);
+            let e2 = mesh::sub(m.pos[tv[2]], p0);
+            // g in the triangle plane as a mix of its two edges
+            let (d11, d12, d22) = (mesh::dot(e1, e1), mesh::dot(e1, e2), mesh::dot(e2, e2));
+            let (g1, g2) = (mesh::dot(g, e1), mesh::dot(g, e2));
+            let den = d11 * d22 - d12 * d12;
+            if den.abs() < 1e-18 {
+                continue;
+            }
+            let a = (d22 * g1 - d12 * g2) / den;
+            let b = (d11 * g2 - d12 * g1) / den;
+            // the same mix of the flat edges (mirror applied, rotation not)
+            let fl = |i: usize| {
+                let p = self.uv[c[i]];
+                [if self.mirror { -p[0] } else { p[0] }, p[1]]
+            };
+            let (q0, q1, q2) = (fl(0), fl(1), fl(2));
+            let v = [a * (q1[0] - q0[0]) + b * (q2[0] - q0[0]), a * (q1[1] - q0[1]) + b * (q2[1] - q0[1])];
+            let l = v[0].hypot(v[1]);
+            if l < 1e-12 {
+                continue;
+            }
+            let mut w = m.tri_area[t];
+            if let Some((at, lt0)) = near {
+                let tc = tv.iter().fold([0.0; 3], |s, &v| mesh::add(s, mesh::scale(m.pos[v], 1.0 / 3.0)));
+                let d = mesh::len(mesh::sub(tc, at)) / r;
+                w *= if lt == lt0 { 1.0 } else { (-d * d).exp() * mesh::dot(m.tri_normal[t], m.tri_normal[self.tris[lt0]]).max(0.0) };
+            }
+            sum[0] += v[0] / l * w;
+            sum[1] += v[1] / l * w;
+        }
+        if sum[0].hypot(sum[1]) < 1e-12 {
+            return None;
+        }
+        Some((90.0 - sum[1].atan2(sum[0]).to_degrees()).rem_euclid(360.0))
+    }
+
+    /// Outline first, holes after it, for a piece that is flat now but not one simple shape.
+    pub fn sort_loops(&mut self) {
+        if self.loops.len() > 1 {
+            let area = |l: &Vec<usize>| (0..l.len()).map(|i| (self.uv[l[i]], self.uv[l[(i + 1) % l.len()]])).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>().abs();
+            let mut l: Vec<(f64, Vec<usize>)> = std::mem::take(&mut self.loops).into_iter().map(|l| (area(&l), l)).collect();
+            l.sort_by(|a, b| b.0.total_cmp(&a.0));
+            self.loops = l.into_iter().map(|x| x.1).collect();
+        }
+    }
+
     pub fn is_disk(&self) -> bool {
         self.euler == 1 && self.loops.len() == 1
+    }
+
+    /// One flat shape, perhaps with loose slits in it: a slit runs along each of its edges twice,
+    /// once per side, and does not keep a piece from lying flat the way an open end does.
+    pub fn lies_flat(&self) -> bool {
+        let slit = |l: &Vec<usize>| {
+            let mut e: Vec<(usize, usize)> = (0..l.len()).map(|i| (self.vert_global[l[i]], self.vert_global[l[(i + 1) % l.len()]])).map(|(a, b)| (a.min(b), a.max(b))).collect();
+            e.sort_unstable();
+            e.chunks(2).all(|p| p.len() == 2 && p[0] == p[1])
+        };
+        let slits = self.loops.iter().filter(|l| slit(l)).count();
+        self.is_disk() || self.loops.len() == slits + 1 && self.euler + slits as i64 == 1
     }
 
     pub fn world(&self, p: V2) -> V2 {
@@ -81,14 +236,6 @@ impl Island {
             hi[1] = hi[1].max(p[1]);
         }
         (lo, hi)
-    }
-
-    /// Loops as world points, in order, material on the left.
-    pub fn world_loops(&self) -> Vec<Vec<V2>> {
-        self.loops
-            .iter()
-            .map(|l| l.iter().map(|&i| self.world_uv(i)).collect())
-            .collect()
     }
 }
 
@@ -239,7 +386,14 @@ fn island_from_tris(m: &Mesh, seams: &[bool], tris: Vec<usize>) -> Island {
         dir: None,
         fabric: 0,
         allow: None,
+        relief: Vec::new(),
+        relief_allow: 0.0,
+        pin: false,
         paper: None,
+        grain3: None,
+        grain_at: None,
+        grain: false,
+        scan: None,
     }
 }
 
@@ -370,7 +524,7 @@ pub fn ensure_flat_pieces(m: &Mesh, seams: &mut [bool]) -> usize {
         let islands = build_islands(m, seams);
         let mut changed = false;
         for isl in &islands {
-            if isl.is_disk() {
+            if isl.lies_flat() {
                 continue;
             }
             let new = cut_island(m, isl);
@@ -514,19 +668,6 @@ fn crossable_local(isl: &Island, a: usize, b: usize) -> bool {
     !isl.bedges
         .iter()
         .any(|&(x, y, _)| (x == a && y == b) || (x == b && y == a))
-}
-
-/// Mark edges sharper than `angle_deg` as seams (like an automatic "hard edge" cut).
-pub fn auto_seams_by_angle(m: &Mesh, seams: &mut [bool], angle_deg: f64) -> usize {
-    let mut n = 0;
-    for e in 0..m.edges.len() {
-        if m.edge_real[e] && !seams[e] && m.edge_polys[e].len() == 2 && m.edge_angle(e) >= angle_deg
-        {
-            seams[e] = true;
-            n += 1;
-        }
-    }
-    n
 }
 
 // ------------------------------------------------------------------ flattening
@@ -730,8 +871,30 @@ fn conformal(m: &Mesh, isl: &Island, frames: &[[V2; 3]]) -> Vec<V2> {
             x[col[v] * 2] = mesh::dot(p, dir);
         }
     }
-    let apply = |xx: &[f64], out: &mut [f64]| sp.at_a_x(xx, out);
-    pcg(&apply, &b, &diag, &mut x, 4000, 1e-9);
+    // unknowns in the order of their points, both coordinates together
+    let mut nb = vec![Vec::new(); nfree];
+    for c in &isl.corner {
+        for (a, b) in [(c[0], c[1]), (c[1], c[2]), (c[2], c[0])] {
+            if col[a] != usize::MAX && col[b] != usize::MAX {
+                nb[col[a]].push(col[b]);
+                nb[col[b]].push(col[a]);
+            }
+        }
+    }
+    let perm = solve::order(&nb).into_iter().flat_map(|v| [v * 2, v * 2 + 1]).collect();
+    let mut off = Vec::with_capacity(sp.rows.len() * 15);
+    for r in &sp.rows {
+        for (k, &(i, a)) in r.iter().enumerate() {
+            off.extend(r[k + 1..].iter().map(|&(j, b)| (i, j, a * b)));
+        }
+    }
+    match solve::Ldl::new(&diag, &off, perm) {
+        Some(f) => {
+            x = b;
+            f.solve(&mut x);
+        }
+        None => pcg(&|xx, out| sp.at_a_x(xx, out), &b, &diag, &mut x, 4000, 1e-9),
+    }
     let mut uv = vec![[0.0, 0.0]; nv];
     for v in 0..nv {
         uv[v] = match pinned.get(&v) {
@@ -752,8 +915,44 @@ fn conformal(m: &Mesh, isl: &Island, frames: &[[V2; 3]]) -> Vec<V2> {
     uv
 }
 
+/// The part of the length-keeping system that stays the same from pass to pass.
+struct Passes {
+    pin: usize,
+    lap: Vec<Vec<(usize, f64)>>,
+    diag: Vec<f64>,
+    direct: Option<solve::Ldl>,
+}
+
+impl Passes {
+    fn new(isl: &Island, cots: &[[f64; 3]], pin: usize) -> Passes {
+        let nv = isl.uv.len();
+        let mut lap: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nv];
+        let mut diag = vec![0.0; nv];
+        let mut off = Vec::with_capacity(cots.len() * 3);
+        for (c, ct) in isl.corner.iter().zip(cots) {
+            for k in 0..3 {
+                let (i, j, w) = (c[(k + 1) % 3], c[(k + 2) % 3], ct[k]);
+                diag[i] += w;
+                diag[j] += w;
+                lap[i].push((j, -w));
+                lap[j].push((i, -w));
+                if i != pin && j != pin {
+                    off.push((i, j, -w));
+                }
+            }
+        }
+        if let Some(d) = diag.get_mut(pin) {
+            *d = 1.0;
+        }
+        let nb: Vec<Vec<usize>> = lap.iter().map(|l| l.iter().map(|x| x.0).collect()).collect();
+        let direct = solve::Ldl::new(&diag, &off, solve::order(&nb));
+        Passes { pin, lap, diag, direct }
+    }
+}
+
 /// One length-keeping optimize pass (local rotations, then a global solve).
-fn optimize_pass(isl: &mut Island, frames: &[[V2; 3]], cots: &[[f64; 3]], pin: usize) {
+fn optimize_pass(isl: &mut Island, frames: &[[V2; 3]], cots: &[[f64; 3]], sys: &Passes) {
+    let (pin, lap, diag) = (sys.pin, &sys.lap, &sys.diag);
     let nv = isl.uv.len();
     let mut rots = Vec::with_capacity(isl.corner.len());
     for (lt, c) in isl.corner.iter().enumerate() {
@@ -776,9 +975,7 @@ fn optimize_pass(isl: &mut Island, frames: &[[V2; 3]], cots: &[[f64; 3]], pin: u
         let th = (s[1][0] - s[0][1]).atan2(s[0][0] + s[1][1]);
         rots.push(th.sin_cos());
     }
-    // assemble Laplacian and right-hand side
-    let mut lap: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nv];
-    let mut diag = vec![0.0; nv];
+    // right-hand side
     let mut bx = vec![0.0; nv];
     let mut by = vec![0.0; nv];
     for (lt, c) in isl.corner.iter().enumerate() {
@@ -790,10 +987,6 @@ fn optimize_pass(isl: &mut Island, frames: &[[V2; 3]], cots: &[[f64; 3]], pin: u
             let (vi, vj) = (c[i], c[j]);
             let dq = [q[i][0] - q[j][0], q[i][1] - q[j][1]];
             let rq = [cs * dq[0] - sn * dq[1], sn * dq[0] + cs * dq[1]];
-            diag[vi] += w;
-            diag[vj] += w;
-            lap[vi].push((vj, -w));
-            lap[vj].push((vi, -w));
             bx[vi] += w * rq[0];
             by[vi] += w * rq[1];
             bx[vj] -= w * rq[0];
@@ -817,8 +1010,6 @@ fn optimize_pass(isl: &mut Island, frames: &[[V2; 3]], cots: &[[f64; 3]], pin: u
             out[v] = s;
         }
     };
-    let mut d2 = diag.clone();
-    d2[pin] = 1.0;
     for (b, comp) in [(&mut bx, 0usize), (&mut by, 1usize)] {
         // move the pinned value to the right-hand side
         for v in 0..nv {
@@ -832,8 +1023,17 @@ fn optimize_pass(isl: &mut Island, frames: &[[V2; 3]], cots: &[[f64; 3]], pin: u
             }
         }
         b[pin] = pinv[comp];
-        let mut x: Vec<f64> = isl.uv.iter().map(|p| p[comp]).collect();
-        pcg(&apply, b, &d2, &mut x, 400, 1e-8);
+        let x = match &sys.direct {
+            Some(f) => {
+                f.solve(b);
+                std::mem::take(b)
+            }
+            None => {
+                let mut x: Vec<f64> = isl.uv.iter().map(|p| p[comp]).collect();
+                pcg(&apply, b, diag, &mut x, 400, 1e-8);
+                x
+            }
+        };
         for v in 0..nv {
             isl.uv[v][comp] = x[v];
         }
@@ -869,13 +1069,114 @@ fn frames_and_cots(m: &Mesh, isl: &Island) -> (Vec<[V2; 3]>, Vec<[f64; 3]>) {
     (frames, cots)
 }
 
+/// A first flat shape for a piece with holes (a sleeve, a body with open legs): its longest
+/// border on a circle, everything else inside it, each hole kept open. Nothing folds over.
+fn spread(m: &Mesh, isl: &Island, cots: &[[f64; 3]]) -> Vec<V2> {
+    let nv = isl.uv.len();
+    let p3 = |i: usize| m.pos[isl.vert_global[i]];
+    let len = |l: &Vec<usize>| (0..l.len()).map(|i| mesh::len(mesh::sub(p3(l[i]), p3(l[(i + 1) % l.len()])))).sum::<f64>();
+    let o = (0..isl.loops.len()).max_by(|&a, &b| len(&isl.loops[a]).total_cmp(&len(&isl.loops[b]))).unwrap_or(0);
+    let mut fixed: Vec<Option<V2>> = vec![None; nv];
+    let (rim, total) = (&isl.loops[o], len(&isl.loops[o]).max(1e-12));
+    let mut at = 0.0;
+    for i in 0..rim.len() {
+        let a = at / total * std::f64::consts::TAU;
+        fixed[rim[i]] = Some([total / std::f64::consts::TAU * a.cos(), total / std::f64::consts::TAU * a.sin()]);
+        at += mesh::len(mesh::sub(p3(rim[i]), p3(rim[(i + 1) % rim.len()])));
+    }
+    // links between points; a point in the middle of each hole holds its border apart
+    let mut links: Vec<(usize, usize, f64)> = Vec::with_capacity(isl.corner.len() * 3);
+    for (c, w) in isl.corner.iter().zip(cots) {
+        (0..3).for_each(|k| links.push((c[(k + 1) % 3], c[(k + 2) % 3], w[k])));
+    }
+    let mut n = nv;
+    for (_, l) in isl.loops.iter().enumerate().filter(|x| x.0 != o) {
+        l.iter().for_each(|&v| links.push((v, n, 0.5)));
+        fixed.push(None);
+        n += 1;
+    }
+    let mut col = vec![usize::MAX; n];
+    let mut free = 0;
+    for v in 0..n {
+        if fixed[v].is_none() {
+            col[v] = free;
+            free += 1;
+        }
+    }
+    let (mut diag, mut off, mut b) = (vec![1e-12; free], Vec::new(), [vec![0.0; free], vec![0.0; free]]);
+    let mut nb = vec![Vec::new(); free];
+    for &(i, j, w) in &links {
+        for (i, j) in [(i, j), (j, i)] {
+            if col[i] == usize::MAX {
+                continue;
+            }
+            diag[col[i]] += w;
+            match fixed[j] {
+                Some(p) => (0..2).for_each(|k| b[k][col[i]] += w * p[k]),
+                None => {
+                    nb[col[i]].push(col[j]);
+                    if i < j {
+                        off.push((col[i], col[j], -w));
+                    }
+                }
+            }
+        }
+    }
+    let direct = solve::Ldl::new(&diag, &off, solve::order(&nb));
+    let x = b.map(|mut b| match &direct {
+        Some(f) => {
+            f.solve(&mut b);
+            b
+        }
+        None => {
+            let mut x = vec![0.0; free];
+            let apply = |x: &[f64], out: &mut [f64]| {
+                (0..free).for_each(|i| out[i] = diag[i] * x[i]);
+                for &(i, j, w) in &off {
+                    out[i] += w * x[j];
+                    out[j] += w * x[i];
+                }
+            };
+            pcg(&apply, &b, &diag, &mut x, 2000, 1e-9);
+            x
+        }
+    });
+    (0..nv).map(|v| fixed[v].unwrap_or_else(|| [x[0][col[v]], x[1][col[v]]])).collect()
+}
+
+/// Length-keeping passes for a piece with holes: each goes only as far as nothing folds over.
+fn relax(isl: &mut Island, frames: &[[V2; 3]], cots: &[[f64; 3]], sys: &Passes, passes: usize) {
+    let folds = |isl: &Island| isl.corner.iter().filter(|c| tri_area2(isl.uv[c[0]], isl.uv[c[1]], isl.uv[c[2]]) <= 0.0).count();
+    let start = folds(isl);
+    for _ in 0..passes {
+        let from = isl.uv.clone();
+        optimize_pass(isl, frames, cots, sys);
+        let to = std::mem::replace(&mut isl.uv, from.clone());
+        let mut t = 1.0;
+        loop {
+            for i in 0..to.len() {
+                isl.uv[i] = [from[i][0] + (to[i][0] - from[i][0]) * t, from[i][1] + (to[i][1] - from[i][1]) * t];
+            }
+            if folds(isl) <= start {
+                break;
+            }
+            t *= 0.5;
+            if t < 0.02 {
+                isl.uv = from;
+                return;
+            }
+        }
+    }
+}
+
 /// Flatten one island in place: conformal start, optimize passes, then real-space area scaling.
 pub fn flatten(m: &Mesh, isl: &mut Island, p: &FlatParams) {
     if isl.tris.is_empty() {
         return;
     }
     let (frames, cots) = frames_and_cots(m, isl);
-    let conf = conformal(m, isl, &frames);
+    let holes = !isl.lies_flat();
+    let conf = if holes { spread(m, isl, &cots) } else { conformal(m, isl, &frames) };
     isl.uv = conf.clone();
     scale_to_3d_area(isl);
     let conf_scaled = isl.uv.clone();
@@ -886,8 +1187,11 @@ pub fn flatten(m: &Mesh, isl: &mut Island, p: &FlatParams) {
             .and_then(|l| l.first())
             .copied()
             .unwrap_or(0);
-        for _ in 0..p.iterations {
-            optimize_pass(isl, &frames, &cots, pin);
+        let sys = Passes::new(isl, &cots, pin);
+        if holes {
+            relax(isl, &frames, &cots, &sys, p.iterations);
+        } else {
+            (0..p.iterations).for_each(|_| optimize_pass(isl, &frames, &cots, &sys));
         }
         if p.mix < 1.0 {
             for i in 0..isl.uv.len() {
@@ -898,6 +1202,7 @@ pub fn flatten(m: &Mesh, isl: &mut Island, p: &FlatParams) {
         }
         scale_to_3d_area(isl);
     }
+    isl.sort_loops();
     center(isl);
     orient_upright(m, isl);
     measure_stretch(m, isl);
@@ -959,8 +1264,11 @@ pub fn optimize(m: &Mesh, isl: &mut Island, iterations: usize) {
         .and_then(|l| l.first())
         .copied()
         .unwrap_or(0);
-    for _ in 0..iterations {
-        optimize_pass(isl, &frames, &cots, pin);
+    let sys = Passes::new(isl, &cots, pin);
+    if !isl.lies_flat() {
+        relax(isl, &frames, &cots, &sys, iterations);
+    } else {
+        (0..iterations).for_each(|_| optimize_pass(isl, &frames, &cots, &sys));
     }
     scale_to_3d_area(isl);
     center(isl);
@@ -969,7 +1277,8 @@ pub fn optimize(m: &Mesh, isl: &mut Island, iterations: usize) {
 
 /// Real space: s_i = sqrt(A3D_i / Auv_i) so each piece has its true surface area.
 fn scale_to_3d_area(isl: &mut Island) {
-    let a = isl.uv_area().abs();
+    // a piece that folds over itself counts every face
+    let a = if isl.is_disk() { isl.uv_area().abs() } else { isl.corner.iter().map(|c| tri_area2(isl.uv[c[0]], isl.uv[c[1]], isl.uv[c[2]]).abs()).sum() };
     if a < 1e-12 {
         return;
     }
@@ -1075,4 +1384,100 @@ pub fn stretch_color(v: f64) -> [f32; 3] {
         out[k] = (neutral[k] + (target[k] - neutral[k]) * t) as f32;
     }
     out
+}
+
+#[cfg(test)]
+mod grain_tests {
+    use super::*;
+    use crate::surface::tests::sphere;
+
+    /// A tall strip over the top of a ball, from the front to the back.
+    fn strap() -> (Mesh, Island) {
+        let m = sphere(48, 32);
+        let hi = m.bounds().1[0];
+        let on = |t: usize| {
+            let p = &m.polys[m.tri_poly[t]];
+            let c = p.iter().fold([0.0; 3], |s, &v| mesh::add(s, mesh::scale(m.pos[v], 1.0 / p.len() as f64)));
+            c[0].abs() < hi * 0.45 && c[2] > -0.55 * hi
+        };
+        let seams: Vec<bool> = m.edge_tris.iter().map(|t| t.len() == 2 && on(t[0]) != on(t[1])).collect();
+        let mut isl = build_islands(&m, &seams).into_iter().find(|i| on(i.tris[0])).unwrap();
+        assert!(isl.is_disk());
+        flatten(&m, &mut isl, &FlatParams { iterations: 60, mix: 1.0 });
+        (m, isl)
+    }
+
+    #[test]
+    fn grain_is_read_where_it_was_drawn() {
+        let (m, isl) = strap();
+        let r = m.bounds().1[0];
+        // "up" at the front runs towards the back over the top: at the back it is the other way
+        let s = 0.5f64.sqrt() * r;
+        let front = isl.angle_for_grain(&m, [0.0, s, s], Some([0.0, -s, s])).unwrap();
+        let back = isl.angle_for_grain(&m, [0.0, -s, s], Some([0.0, s, s])).unwrap();
+        let d = (front - back).rem_euclid(360.0);
+        assert!((d - 180.0).abs() < 4.0, "{front} {back}");
+        // and it runs along the strip, whichever way that lies on the fabric
+        let mut turned = isl.clone();
+        turned.angle = front.to_radians();
+        let (lo, hi) = turned.bbox_world();
+        assert!(hi[1] - lo[1] > 1.5 * (hi[0] - lo[0]), "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn pieces_cut_from_a_long_one_keep_its_grain() {
+        let (m, mut whole) = strap();
+        let r = m.bounds().1[0];
+        let s = 0.5f64.sqrt() * r;
+        // slanted grain, drawn at the front
+        let at = [0.0, -s, s];
+        whole.angle = whole.angle_for_grain(&m, [0.4 * r, 0.5 * s, 0.5 * s], Some(at)).unwrap().to_radians();
+        let mut up = vec![None; m.tris.len()];
+        for (lt, &t) in whole.tris.iter().enumerate() {
+            up[t] = whole.up_on(&m, lt);
+        }
+        // cut in two over the top
+        let back = |t: usize| m.tris[t].iter().map(|&v| m.pos[v][1]).sum::<f64>() > 0.0;
+        let on: std::collections::HashSet<usize> = whole.tris.iter().copied().collect();
+        let side = |t: usize| (on.contains(&t), back(t));
+        let seams: Vec<bool> = m.edge_tris.iter().map(|t| t.len() == 2 && side(t[0]) != side(t[1])).collect();
+        let halves: Vec<Island> = build_islands(&m, &seams).into_iter().filter(|i| on.contains(&i.tris[0])).collect();
+        assert_eq!(halves.len(), 2);
+        for mut h in halves {
+            flatten(&m, &mut h, &FlatParams { iterations: 60, mix: 1.0 });
+            h.angle = h.angle_for(&m, None, &|t| up[t]).unwrap().to_radians();
+            assert_eq!(h.gap_to(&m, at) < 0.05 * r, !back(h.tris[0]));
+            // the fabric runs the same way over the model as before the cut
+            let (mut sum, mut n) = (0.0, 0.0);
+            for (lt, &t) in h.tris.iter().enumerate() {
+                sum += mesh::dot(h.up_on(&m, lt).unwrap(), up[t].unwrap()) * m.tri_area[t];
+                n += m.tri_area[t];
+            }
+            assert!((sum / n).acos().to_degrees() < 6.0, "{}", (sum / n).acos().to_degrees());
+        }
+    }
+
+    #[test]
+    fn a_sleeve_is_unwrapped_as_it_is() {
+        let (m, _) = crate::mesh::sample(crate::mesh::Sample::Sleeve);
+        let mut isl = build_islands(&m, &vec![false; m.edges.len()]).remove(0);
+        assert_eq!(isl.loops.len(), 2);
+        flatten(&m, &mut isl, &FlatParams { iterations: 20, mix: 1.0 });
+        assert!(isl.uv.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+        // a flat ring that does not fold over: outline first, the hole inside it
+        assert!(isl.corner.iter().all(|c| tri_area2(isl.uv[c[0]], isl.uv[c[1]], isl.uv[c[2]]) > 0.0));
+        let size = |l: &Vec<usize>| (0..l.len()).map(|i| tri_area2([0.0, 0.0], isl.uv[l[i]], isl.uv[l[(i + 1) % l.len()]])).sum::<f64>();
+        let (out, hole) = (size(&isl.loops[0]), size(&isl.loops[1]));
+        assert!(out > 0.0 && hole < 0.0 && out > -hole, "{out} {hole}");
+    }
+
+    #[test]
+    fn the_center_line_goes_all_the_way_around() {
+        let m = sphere(48, 32);
+        for ax in 0..2 {
+            let l = crate::drawn::plane_lines(&m, ax, 0.0);
+            let len: f64 = l.iter().map(|[a, b]| mesh::len(mesh::sub(*b, *a))).sum();
+            assert!((len / (std::f64::consts::TAU * m.bounds().1[2]) - 1.0).abs() < 0.01, "{ax}: {len}");
+        }
+    }
 }

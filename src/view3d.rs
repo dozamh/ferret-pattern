@@ -68,6 +68,36 @@ impl Camera {
         }
     }
 
+    /// Ray through a screen point: (start, unit direction).
+    pub fn ray(&self, rect: Rect, p: Pos2) -> (V3, V3) {
+        let b = self.basis();
+        let s = (self.fov.to_radians() * 0.5).tan() / (rect.height() as f64 * 0.5);
+        let c = rect.center();
+        let (x, y) = ((p.x - c.x) as f64 * s, (c.y - p.y) as f64 * s);
+        if self.ortho {
+            let side = mesh::add(mesh::scale(b.r, x * self.dist), mesh::scale(b.u, y * self.dist));
+            (mesh::add(self.far(&b), side), b.f)
+        } else {
+            (b.eye, mesh::norm(mesh::add(b.f, mesh::add(mesh::scale(b.r, x), mesh::scale(b.u, y)))))
+        }
+    }
+
+    /// The ray that shows the point q.
+    pub fn ray_to(&self, b: &Basis, q: V3) -> (V3, V3) {
+        if self.ortho {
+            let far = self.far(b);
+            let v = mesh::sub(q, far);
+            (mesh::sub(q, mesh::scale(b.f, mesh::dot(v, b.f))), b.f)
+        } else {
+            (b.eye, mesh::norm(mesh::sub(q, b.eye)))
+        }
+    }
+
+    /// Without perspective the model can also be behind the eye: rays start well before it.
+    fn far(&self, b: &Basis) -> V3 {
+        mesh::sub(b.eye, mesh::scale(b.f, self.dist * 20.0 + 1000.0))
+    }
+
     /// world units per screen pixel at the target distance
     pub fn px_size(&self, rect: Rect) -> f64 {
         let t = (self.fov.to_radians() * 0.5).tan();
@@ -137,5 +167,27 @@ pub fn in_tri(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> Option<[f32; 3]> {
         Some([l0, l1, l2])
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rays_go_through_what_is_drawn() {
+        let rect = Rect::from_min_size(Pos2::new(40.0, 20.0), egui::Vec2::new(900.0, 600.0));
+        for ortho in [false, true] {
+            let cam = Camera { ortho, yaw: 33.0, pitch: -20.0, target: [1.0, 2.0, 3.0], ..Default::default() };
+            let b = cam.basis();
+            for q in [[0.0, 0.0, 0.0], [5.0, -3.0, 9.0]] {
+                let (p, _) = cam.project(&b, rect, q).unwrap();
+                for (o, d) in [cam.ray(rect, p), cam.ray_to(&b, q)] {
+                    let v = mesh::sub(q, o);
+                    let off = mesh::sub(v, mesh::scale(d, mesh::dot(v, d)));
+                    assert!(mesh::len(off) < 1e-2 && mesh::dot(v, d) > 0.0, "{ortho} {off:?}");
+                }
+            }
+        }
     }
 }

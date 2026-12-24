@@ -1,7 +1,7 @@
 //! Model loaders (STL, binary FBX) and the project file (.fpat, plain text; older .pfold files open too).
 
 use crate::mesh::{self, Mesh, Unit, V3};
-use crate::pattern::{CanvasKind, Fabric, FabricSettings, Orient};
+use crate::pattern::{CanvasKind, Fabric, FabricSettings, Orient, Printer};
 use crate::unfold::{self, FlatParams, Island};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -366,7 +366,11 @@ pub fn save_project(
         f.gap,
         if f.orient == Orient::BestFit { 1 } else { 0 }
     );
+    // (projects without this line are from before pieces could touch)
+    let _ = writeln!(s, "nest 1");
     let _ = writeln!(s, "flat {} {}", flat.iterations, flat.mix);
+    let p = &f.printer;
+    let _ = writeln!(s, "printer {} {} {} {} {} {}", p.margin[0], p.margin[1], p.margin[2], p.margin[3], p.scale[0], p.scale[1]);
     let _ = writeln!(s, "canvas {}", f.length.map(|l| l.to_string()).unwrap_or("-".into()));
     for fb in fabrics {
         let _ = writeln!(s, "fab {} {} {}", hex(fb.color), fb.allowance, fb.name.replace('\n', " "));
@@ -390,6 +394,8 @@ pub fn save_project(
         );
         let last = |l: Option<(f64, f64)>| l.map(|(w, l)| format!("{w} {l}")).unwrap_or("-1 -1".into());
         let _ = writeln!(s, "fabextra {} {} {} {} {}", fb.margin, fb.auto_flip as u8, fb.to_paper as u8, last(fb.last_m), last(fb.last_yd));
+        let _ = writeln!(s, "fabpile {} {} {} {}", fb.pile.length, fb.pile.density, fb.pile.structure, fb.pile.bend);
+        let _ = writeln!(s, "fabrelief {}", fb.relief);
         if !fb.notes.is_empty() {
             let _ = writeln!(s, "fabnote {}", fb.notes.replace('\n', " "));
         }
@@ -416,7 +422,7 @@ pub fn save_project(
             let _ = writeln!(
                 s,
                 "piece {} {} {} {} {} {} {} {}",
-                i.tris[0],
+                i.tris.first().map(|t| t.to_string()).unwrap_or("photo".into()),
                 i.angle,
                 i.offset[0],
                 i.offset[1],
@@ -426,8 +432,26 @@ pub fn save_project(
                 i.name.replace('\n', " ")
             );
             let _ = writeln!(s, "pfab {}", i.fabric);
+            if let Some(sc) = &i.scan {
+                let or = |t: &str| if t.is_empty() { "-".to_string() } else { t.to_string() };
+                let _ = writeln!(s, "pphoto {} {} {} {} {}", sc.cut as u8, or(&sc.id), or(&sc.photo), sc.dir.map(|d| d.to_string()).unwrap_or("-".into()), sc.name);
+                for m in &sc.marks {
+                    let _ = writeln!(s, "pmark {} {} {} {} {} {}", m.arrow as u8, m.a[0], m.a[1], m.b[0], m.b[1], m.label);
+                }
+            }
             if let Some((a, o)) = i.paper {
                 let _ = writeln!(s, "ppaper {} {} {}", a, o[0], o[1]);
+            }
+            if let Some(g) = i.grain3 {
+                let _ = write!(s, "pgrain {} {} {}", g[0], g[1], g[2]);
+                if let Some(a) = i.grain_at {
+                    let _ = write!(s, " {} {} {}", a[0], a[1], a[2]);
+                }
+                s.push('\n');
+            }
+            let _ = writeln!(s, "pgset {}", i.grain as u8);
+            if i.pin {
+                let _ = writeln!(s, "ppin 1");
             }
             let _ = write!(s, "uv {}", i.uv.len());
             for p in &i.uv {
@@ -447,7 +471,8 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
     }
     let mut name = "Project".to_string();
     let (mut mu, mut du) = (Unit::Cm, Unit::Cm);
-    let mut fabric = FabricSettings { width: 150.0, margin: 1.0, allowance: 1.0, gap: 1.0, orient: Orient::KeepGrain, length: None };
+    let mut nest = false;
+    let mut fabric = FabricSettings { width: 150.0, margin: 1.0, allowance: 1.0, gap: 0.0, orient: Orient::KeepGrain, length: None, printer: Printer::default() };
     let mut flat = FlatParams { iterations: 20, mix: 1.0 };
     let mut fabrics: Vec<Fabric> = Vec::new();
     let mut canvas_len: Option<f64> = None;
@@ -465,7 +490,12 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
         name: String,
         fab: usize,
         paper: Option<(f64, [f64; 2])>,
+        grain3: Option<[f64; 3]>,
+        grain_at: Option<[f64; 3]>,
+        grain: Option<bool>,
+        pin: bool,
         uv: Vec<[f64; 2]>,
+        scan: Option<crate::scan::Scan>,
     }
     let mut pieces: Vec<P> = Vec::new();
     for line in lines {
@@ -480,17 +510,21 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
                     du = unit_from(v[1]);
                 }
             }
+            "nest" => nest = true,
             "fabric" => {
                 let v = nums();
                 if v.len() == 5 {
-                    fabric = FabricSettings {
-                        width: v[0],
-                        margin: v[1],
-                        allowance: v[2],
-                        gap: v[3],
-                        orient: if v[4] > 0.5 { Orient::BestFit } else { Orient::KeepGrain },
-                        length: None,
-                    };
+                    fabric.width = v[0];
+                    fabric.margin = v[1];
+                    fabric.allowance = v[2];
+                    fabric.gap = v[3];
+                    fabric.orient = if v[4] > 0.5 { Orient::BestFit } else { Orient::KeepGrain };
+                }
+            }
+            "printer" => {
+                let v = nums();
+                if v.len() == 6 {
+                    fabric.printer = Printer { margin: [v[0], v[1], v[2], v[3]], scale: [v[4], v[5]] };
                 }
             }
             "canvas" => canvas_len = rest.trim().parse::<f64>().ok().filter(|l| *l > 0.0),
@@ -527,6 +561,34 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
                     fb.last_m = if v[3] > 0.0 { Some((v[3], v[4])) } else { None };
                     fb.last_yd = if v[5] > 0.0 { Some((v[5], v[6])) } else { None };
                     has_extra = true;
+                }
+            }
+            "fabpile" => {
+                let v = nums();
+                if let (Some(fb), true) = (fabrics.last_mut(), v.len() >= 4) {
+                    fb.pile = crate::pattern::Pile { length: v[0], density: v[1], structure: v[2], bend: v[3] };
+                }
+            }
+            "pgrain" => {
+                let v = nums();
+                if let (Some(p), true) = (pieces.last_mut(), v.len() >= 3) {
+                    p.grain3 = Some([v[0], v[1], v[2]]);
+                    p.grain_at = (v.len() == 6).then(|| [v[3], v[4], v[5]]);
+                }
+            }
+            "fabrelief" => {
+                if let (Some(fb), Some(&a)) = (fabrics.last_mut(), nums().first()) {
+                    fb.relief = a.max(0.0);
+                }
+            }
+            "ppin" => {
+                if let Some(p) = pieces.last_mut() {
+                    p.pin = rest.trim() == "1";
+                }
+            }
+            "pgset" => {
+                if let Some(p) = pieces.last_mut() {
+                    p.grain = Some(rest.trim() == "1");
                 }
             }
             "ppaper" => {
@@ -568,7 +630,7 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
                 let t: Vec<&str> = rest.splitn(8, ' ').collect();
                 if t.len() >= 7 {
                     pieces.push(P {
-                        tri: t[0].parse().unwrap_or(0),
+                        tri: if t[0] == "photo" { usize::MAX } else { t[0].parse().unwrap_or(0) },
                         angle: t[1].parse().unwrap_or(0.0),
                         off: [t[2].parse().unwrap_or(0.0), t[3].parse().unwrap_or(0.0)],
                         mirror: t[4] == "1",
@@ -577,8 +639,27 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
                         name: t.get(7).map(|s| s.to_string()).unwrap_or_default(),
                         fab: 0,
                         paper: None,
+                        grain3: None,
+                        grain_at: None,
+                        grain: None,
+                        pin: false,
                         uv: Vec::new(),
+                        scan: None,
                     });
+                }
+            }
+            "pphoto" => {
+                let t: Vec<&str> = rest.splitn(5, ' ').collect();
+                if let (Some(p), true) = (pieces.last_mut(), t.len() >= 4) {
+                    let or = |t: &str| if t == "-" { String::new() } else { t.to_string() };
+                    p.scan = Some(crate::scan::Scan { cut: t[0] == "1", id: or(t[1]), photo: or(t[2]), dir: t[3].parse().ok(), name: t.get(4).unwrap_or(&"").to_string(), marks: Vec::new() });
+                }
+            }
+            "pmark" => {
+                let t: Vec<&str> = rest.splitn(6, ' ').collect();
+                let v: Vec<f64> = t.iter().skip(1).take(4).filter_map(|x| x.parse().ok()).collect();
+                if let (Some(sc), &[a, b, c, d]) = (pieces.last_mut().and_then(|p| p.scan.as_mut()), &v[..]) {
+                    sc.marks.push(crate::scan::ScanMark { arrow: t[0] == "1", a: [a, b], b: [c, d], label: t.get(5).unwrap_or(&"").to_string() });
                 }
             }
             "uv" => {
@@ -590,7 +671,23 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
             _ => {}
         }
     }
-    if polys.is_empty() {
+    // pieces from photos stand on their own
+    let mut photo = Vec::new();
+    for p in pieces.extract_if(.., |p| p.scan.is_some()) {
+        let Some(mut i) = crate::scan::piece(&p.uv, p.scan.unwrap()) else { continue };
+        i.angle = p.angle;
+        i.offset = p.off;
+        i.mirror = p.mirror;
+        i.dir = p.dir;
+        i.grain = p.grain.unwrap_or(false);
+        i.color = p.color;
+        i.name = p.name;
+        i.fabric = p.fab;
+        i.paper = p.paper;
+        i.pin = p.pin;
+        photo.push(i);
+    }
+    if polys.is_empty() && photo.is_empty() {
         return Err("The project has no model".into());
     }
     let m = Mesh::build(&name, pos, polys);
@@ -601,9 +698,11 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
         }
     }
     let islands = if pieces.is_empty() {
-        None
+        if photo.is_empty() { None } else { Some(photo) }
     } else {
         let mut isl = unfold::build_islands(&m, &seams);
+        // a part closed all around has no flat shape until a seam opens it
+        isl.retain(|i| !i.loops.is_empty());
         for i in isl.iter_mut() {
             match pieces.iter().find(|p| p.tri == i.tris[0]) {
                 Some(p) if p.uv.len() == i.uv.len() => {
@@ -616,11 +715,18 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
                     i.name = p.name.clone();
                     i.fabric = p.fab;
                     i.paper = p.paper;
+                    i.pin = p.pin;
+                    i.grain3 = p.grain3;
+                    i.grain_at = p.grain_at;
+                    // older files: a direction there was always set by hand
+                    i.grain = p.grain.unwrap_or(p.dir.is_some());
+                    i.sort_loops();
                     unfold::measure_stretch(&m, i);
                 }
                 _ => unfold::flatten(&m, i, &flat),
             }
         }
+        isl.extend(photo);
         Some(isl)
     };
     fabric.length = canvas_len;
@@ -635,6 +741,10 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
         let mut fb = Fabric::new("Main fabric", [0xd8, 0xc8, 0xa8], fabric.allowance);
         fb.roll_width = fabric.width;
         fabrics.push(fb);
+    }
+    // older projects had 1 cm between the pieces unless someone chose another gap
+    if !nest && fabric.gap == 1.0 {
+        fabric.gap = 0.0;
     }
     Ok(ProjectData { mesh: m, seams, islands, model_unit: mu, unit: du, fabric, flat, fabrics })
 }
@@ -701,6 +811,58 @@ mod tests {
         out[start..start + 8].copy_from_slice(&end.to_le_bytes());
         out[start + 8..start + 16].copy_from_slice(&(n.1.len() as u64).to_le_bytes());
         out[start + 16..start + 24].copy_from_slice(&plen.to_le_bytes());
+    }
+
+    #[test]
+    fn photo_pieces_survive_the_project_file() {
+        let doc = r#"{"format":"ferret-capture-1","units":"mm","photo_ids":["p"],"outlines":[{"name":"Left ear","id":"a","photo_id":"p",
+            "points":[[0,0],[200,0],[200,300],[0,300]],"marks":[{"kind":"fur","points":[[50,50],[150,50]]},{"kind":"tick","points":[[0,100],[10,100]],"label":"A 1"}]}]}"#;
+        let mut one = crate::scan::read_capture(doc).unwrap().pieces.remove(0);
+        one.offset = [12.0, -34.5];
+        one.name = "Ear".into();
+        let mut two = crate::scan::mirrored(&one);
+        two.scan.as_mut().unwrap().cut = true;
+        let f = FabricSettings { width: 150.0, margin: 1.0, allowance: 1.0, gap: 1.0, orient: Orient::KeepGrain, length: None, printer: Printer::default() };
+        let flat = FlatParams { iterations: 20, mix: 1.0 };
+        let fabs = [Fabric::new("Fur", [1, 2, 3], 1.0)];
+        // on their own, and behind the pieces of a model
+        let none = Mesh::build("", Vec::new(), Vec::new());
+        let (ball, cut) = crate::mesh::sample(crate::mesh::Sample::Pillow);
+        let mut seams = vec![false; ball.edges.len()];
+        // closed all around it has no flat piece: only the photo pieces come back
+        let mut with = unfold::build_islands(&ball, &seams);
+        with.extend([one.clone(), two.clone()]);
+        assert!(with[0].loops.is_empty());
+        let text = save_project(&ball, &seams, Some(&with), Unit::Cm, Unit::Cm, &f, &flat, &fabs);
+        assert_eq!(load_project(&text).unwrap_or_else(|e| panic!("{e}")).islands.unwrap().len(), 2);
+        assert!(cut.is_empty());
+        // cut where the upper faces meet the others
+        for (e, s) in seams.iter_mut().enumerate() {
+            let up = |t: usize| ball.tris[t].iter().map(|&v| ball.pos[v][2]).sum::<f64>() > 1e-9;
+            let t = &ball.edge_tris[e];
+            *s = t.len() == 2 && up(t[0]) != up(t[1]);
+        }
+        let mut with = unfold::build_islands(&ball, &seams);
+        let parts = with.len();
+        assert!(parts > 0 && with.iter().all(|i| !i.loops.is_empty()));
+        with[0].grain = true;
+        with[0].grain3 = Some([0.0, 0.6, 0.8]);
+        with[0].grain_at = Some([1.0, -2.0, 3.5]);
+        with.extend([one.clone(), two.clone()]);
+        for (m, sm, isl, n) in [(&none, Vec::new(), vec![one.clone(), two.clone()], 0), (&ball, seams.clone(), with, parts)] {
+            let text = save_project(m, &sm, Some(&isl), Unit::Cm, Unit::Cm, &f, &flat, &fabs);
+            let back = load_project(&text).unwrap_or_else(|e| panic!("{e}"));
+            let got = back.islands.unwrap();
+            assert_eq!(got.len(), n + 2);
+            for (i, g) in got.iter().enumerate() {
+                assert_eq!((g.grain, g.grain3.is_some(), g.grain_at), (i == 0 && n > 0, i == 0 && n > 0, (i == 0 && n > 0).then_some([1.0, -2.0, 3.5])));
+            }
+            for (g, w) in got[n..].iter().zip([&one, &two]) {
+                assert_eq!(g.scan, w.scan);
+                assert_eq!((&g.name, g.mirror, g.dir, g.offset), (&w.name, w.mirror, w.dir, w.offset));
+                assert!((g.angle - w.angle).abs() < 1e-9 && (g.area3d - 600.0).abs() < 1e-9 && g.uv == w.uv);
+            }
+        }
     }
 
     #[test]
@@ -774,7 +936,8 @@ mod tests {
         isl[0].dir = Some(37.5);
         isl[0].fabric = 1;
         isl[0].paper = Some((0.5, [12.0, 34.0]));
-        let f = FabricSettings { width: 140.0, margin: 1.0, allowance: 1.5, gap: 1.0, orient: crate::pattern::Orient::KeepGrain, length: Some(91.44) };
+        isl[0].pin = true;
+        let f = FabricSettings { width: 140.0, margin: 1.0, allowance: 1.5, gap: 1.0, orient: crate::pattern::Orient::KeepGrain, length: Some(91.44), printer: crate::pattern::Printer { margin: [0.3, 0.5, 1.2, 0.4], scale: [1.01, 0.995] } };
         let fabs = vec![
             Fabric::new("Canvas", [1, 2, 3], 1.0),
             {
@@ -786,8 +949,10 @@ mod tests {
                 f.paper_cols = 4;
                 f.margin = 2.5;
                 f.auto_flip = true;
+                f.relief = 0.35;
                 f.to_paper = true;
                 f.last_yd = Some((152.4, 91.44));
+                f.pile = crate::pattern::Pile { length: 4.0, density: 60.0, structure: 20.0, bend: 30.0 };
                 f
             },
         ];
@@ -804,7 +969,10 @@ mod tests {
         assert_eq!(p.seams, s);
         assert_eq!(p.fabrics, fabs);
         assert_eq!(front.fabric, 1);
+        assert_eq!(li.iter().filter(|x| x.pin).count(), 1);
+        assert!(front.pin);
         assert_eq!(front.paper, Some((0.5, [12.0, 34.0])));
         assert_eq!(p.fabric.length, Some(91.44));
+        assert_eq!(p.fabric.printer, f.printer);
     }
 }

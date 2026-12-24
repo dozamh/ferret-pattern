@@ -8,3 +8,7 @@
 MECHANICS.md
 mechanics.json
 *.rs.txt
+
+# built Ferret Capture window (see capture/build.ps1)
+/capture/Ferret Capture
+__pycache__

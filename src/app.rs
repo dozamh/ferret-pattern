@@ -2,19 +2,34 @@
 //! seams and a real-space pattern editor showing the pieces on the fabric.
 
 mod editors;
+mod print_preview;
+mod capture;
+mod curves;
+mod play;
+mod calibrate;
+mod fur;
+mod packing;
+mod point;
+mod shelf;
+mod twin;
 
 use crate::io;
 use crate::mesh::{self, Mesh, Sample, Unit};
 use crate::pattern::{self, Canvas, CanvasKind, Fabric, FabricSettings, Join, Mark, Orient, SeamChain};
+use crate::surface::Surf;
 use crate::unfold::{self, FlatParams, Island, V2};
 use crate::view3d::Camera;
 use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shade3 {
+    /// no colours
     Solid,
+    /// every piece in its own random colour
+    Random,
+    /// fabric colours (and marking regions)
     Pieces,
     Stretch,
 }
@@ -26,12 +41,22 @@ enum Shade2 {
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Select,
-    SeamBrush,
+    /// drag on a piece to set which way its grain / fur runs
+    Grain,
+    /// draw a line on the model: it is cut there
+    Seam,
+    /// show one place in both views
+    Point,
 }
+/// How the lines are drawn.
 #[derive(Clone, Copy, PartialEq)]
-enum SelMode {
-    Edge,
-    Piece,
+enum DrawMode {
+    /// drag freehand, or click points for a smooth curve
+    Draw,
+    /// click points, straight between them
+    Straight,
+    /// drag across the model: a line all the way around it
+    Around,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Area {
@@ -50,7 +75,18 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum PopupKind {
     Unwrap,
-    Seam,
+    Model,
+    /// a line on the model: its point, or the place on it (leg, share of it)
+    Curve { ci: usize, k: Option<usize>, leg: usize, f: f64, cross: Option<crate::drawn::OnCurve> },
+}
+
+/// What comes after the question about unsaved work.
+#[derive(Clone, PartialEq)]
+enum After {
+    New,
+    Open(std::path::PathBuf),
+    Sample(Sample),
+    Quit,
 }
 
 enum Modal {
@@ -58,18 +94,51 @@ enum Modal {
     Rotate { center: V2, start: f64, orig: Vec<(usize, f64, V2)> },
 }
 
+/// Everything an undo step brings back. The models are shared, not copied.
 #[derive(Clone)]
 struct Snapshot {
+    mesh: Arc<Mesh>,
+    subd: Vec<Arc<Mesh>>,
+    cs: crate::drawn::CurveState,
     seams: Vec<bool>,
     islands: Vec<Island>,
     unfolded: bool,
     fabrics: Vec<Fabric>,
-    /// the model and its lower subdivision levels, when the step changed the model
-    geo: Option<Box<(Mesh, Vec<(Mesh, HashMap<(usize, usize), usize>)>)>>,
+}
+
+/// A subdivision running in the background: the levels it made, and the model it started from.
+pub(super) struct BgSubd {
+    rx: std::sync::mpsc::Receiver<Vec<Mesh>>,
+    start: Arc<Mesh>,
+    smooth: bool,
+    auto: bool,
+}
+
+/// Models with fewer faces are refined in the background after import so drawn lines cut
+/// them cleanly (simple subdivision: the shape and size stay exactly the same).
+const AUTO_SUBD_FACES: usize = 3000;
+
+/// Flat shapes of the pieces before the model was cut again, found by geometry, so pieces a
+/// new line does not touch keep their shape instead of being unwrapped again.
+pub(super) struct GeoKeep {
+    q: f64,
+    /// triangle centre -> (old piece, corner positions with their flat points, old local triangle)
+    map: HashMap<[i64; 3], (usize, [([i64; 3], V2); 3], usize)>,
+    counts: Vec<usize>,
+    /// flat place on the fabric of each old piece's points and middle, to put it back there
+    spots: Vec<(HashMap<[i64; 3], V2>, V2)>,
+}
+
+fn qkey(p: mesh::V3, q: f64) -> [i64; 3] {
+    [(p[0] / q).round() as i64, (p[1] / q).round() as i64, (p[2] / q).round() as i64]
 }
 
 /// How many steps Ctrl Z can go back.
 const UNDO_STEPS: usize = 300;
+/// Faces kept in undo steps, all together (keeps the memory within bounds on dense models).
+const UNDO_FACES: usize = 3_000_000;
+/// Strands drawn on the whole model by the fur preview at 100% density.
+const FUR_BUDGET: f64 = 40000.0;
 
 enum Drag3 {
     None,
@@ -77,8 +146,19 @@ enum Drag3 {
     Pan,
     Zoom,
     Box(Pos2),
-    Paint { clear: bool, last: Option<usize> },
     Gizmo,
+    /// grain tool: triangle under the press and where it started
+    Grain { tri: usize, from: Pos2 },
+    /// freehand line on the surface
+    Stroke,
+    /// a line across the model, cut all the way around
+    Around { from: Pos2 },
+    /// moving point k of line ci
+    EditPt { ci: usize, k: usize },
+    /// moving one end (side 0 in, 1 out) of the handles of point k of line ci
+    EditHandle { ci: usize, k: usize, side: usize },
+    /// pulling line ci at a place without a point (leg, share of it)
+    Pull { ci: usize, leg: usize, f: f64 },
 }
 
 enum Drag2 {
@@ -130,10 +210,10 @@ pub struct Shot {
 }
 
 pub struct App {
-    mesh: Mesh,
+    /// the model cut along the seams; `surf` is the uncut one
+    mesh: Arc<Mesh>,
+    surf: Arc<Surf>,
     seams: Vec<bool>,
-    sel: Vec<bool>,
-    active_edge: Option<usize>,
     islands: Vec<Island>,
     isl_sel: Vec<bool>,
     tri_island: Vec<(usize, usize)>,
@@ -141,8 +221,11 @@ pub struct App {
     marks: Vec<Mark>,
     overlaps: Vec<(usize, usize)>,
     outside: Vec<usize>,
+    /// where each piece covers itself when it lies flat, in its own coordinates
+    crossed: Vec<Vec<Vec<V2>>>,
     unfolded: bool,
-    dirty: bool,
+    /// parts closed all around: they have no flat shape until a line opens them
+    shut: usize,
     live_unwrap: bool,
     cam: Camera,
     uv_center: V2,
@@ -161,12 +244,13 @@ pub struct App {
     show_wire2d: bool,
     show_grain3d: bool,
     show_letters3d: bool,
+    /// off: only markings show on the model
+    show_seams: bool,
+    show_nav_gizmo: bool,
     emulate_mmb: bool,
     tool: Tool,
-    sel_mode: SelMode,
     sym_on: bool,
     sym_axis: usize,
-    sym_map: Vec<Option<usize>>,
     show_tools: bool,
     show_sidebar: bool,
     tab: Tab,
@@ -182,9 +266,6 @@ pub struct App {
     dir_pick: Option<(Vec<usize>, bool)>,
     fabrics: Vec<Fabric>,
     fab_open: Option<usize>,
-    path_preview: Option<(usize, usize, Vec<usize>)>,
-    path_color: Color32,
-    hover_twin: Option<usize>,
     canvases: Vec<Canvas>,
     sheets: Vec<Vec<(usize, usize)>>,
     joins: Vec<Join>,
@@ -192,27 +273,87 @@ pub struct App {
     previews: Vec<Option<Canvas>>,
     copy_sheets: Vec<Vec<(usize, usize)>>,
     copy_bad: Vec<usize>,
-    /// lower subdivision levels (mesh, edge point of each old edge), last = one level down
-    subd_stack: Vec<(Mesh, HashMap<(usize, usize), usize>)>,
+    /// uncut models of the lower subdivision levels, last = one level down
+    subd_stack: Vec<Arc<Mesh>>,
     subd_smooth: bool,
+    bg_subd: Option<BgSubd>,
+    /// packing in the background
+    pack_job: Option<packing::PackJob>,
+    geo_keep: Option<GeoKeep>,
+    /// per triangle of the model cut again: which way the fabric ran there before the cut
+    grain_keep: Vec<Option<mesh::V3>>,
+    /// a model waiting for its real size to be confirmed before it comes in
+    calib: Option<calibrate::Calib>,
     /// target bounding box size of the model (cm) and whether the sides keep their ratio
     scale_target: [f64; 3],
     scale_lock: bool,
     show_side_len: bool,
     show_bbox: bool,
     fab_undo_open: bool,
-    /// tool and selection mode at the end of the last frame
-    prev_mode: (Tool, SelMode),
+    printer_dirty: bool,
+    show_print: bool,
+    show_fur: bool,
+    /// lines drawn freely on the model
+    cs: crate::drawn::CurveState,
+    drawing: Option<curves::Drawing>,
+    sel_curve: Option<usize>,
+    /// picked point of the picked curve
+    sel_point: Option<usize>,
+    /// picked stretches of a line: the line, and a place on each of them
+    sel_parts: (usize, Vec<crate::mesh::V3>),
+    /// where the lines cross, for the line looked at last
+    part_cache: std::cell::RefCell<Option<(Vec<crate::drawn::Curve>, usize, Arc<Vec<curves::Part>>)>>,
+    /// soft shading: per triangle corner normals, with the model they were made for
+    smooth_cache: std::cell::RefCell<(u64, Vec<[[f32; 3]; 3]>)>,
+    /// drag of a point, handle or line in progress
+    edit: Option<curves::Edit>,
+    /// where the dragged point snaps
+    magnet: Option<curves::Target>,
+    hover_curve: Option<usize>,
+    /// picked opening line (added automatically)
+    sel_opening: Option<usize>,
+    /// ends of seams that stop inside a piece: (line, point)
+    loose: Vec<(usize, usize)>,
+    pieces_n: usize,
+    recut_ms: f32,
+    panel_rect: Rect,
+    /// the center line on the uncut model, with the axis it was made for
+    center_cache: std::cell::RefCell<Option<(usize, Arc<Vec<[mesh::V3; 2]>>)>>,
+    path_cache: std::cell::RefCell<Vec<(crate::drawn::Curve, Option<Arc<crate::drawn::CurvePath>>)>>,
+    markings: Vec<(usize, V2, V2)>,
+    /// Point tool: the place pointed at, and the one left there by a click
+    probe: Option<mesh::V3>,
+    probe_set: Option<mesh::V3>,
+    cut_cache: std::cell::RefCell<Option<Arc<Surf>>>,
+    /// ambient light for the fur preview: at the model's own vertices, and at the cut model's
+    fur_cache: std::cell::RefCell<(LightOf, LightOf)>,
+    /// colour of the fabric being added from the tool shelf
+    new_color: Color32,
+    /// grain arrows on the model: (piece, places along it with the way the surface faces there)
+    grain_lines: Vec<(usize, Vec<(mesh::V3, mesh::V3)>)>,
+    draw_mode: DrawMode,
+    print_job: usize,
+    print_zoom: f64,
     logo: Option<egui::TextureHandle>,
     drag3: Drag3,
     drag2: Drag2,
-    hover_edge: Option<usize>,
     hover_piece: Option<usize>,
     hover_area: Area,
     fabric_len: f64,
     frame_uv_pending: bool,
     project_path: Option<std::path::PathBuf>,
     pub shot: Option<Shot>,
+    /// the Ferret Capture window opened from here
+    capture: Option<capture::Link>,
+    /// the work as it was last saved or opened
+    saved: u64,
+    /// the question about unsaved work is up; what follows it
+    ask: Option<After>,
+    /// waiting for Ferret Capture to close before this window does
+    quitting: Option<std::time::Instant>,
+    quit_ok: bool,
+    /// scripted input (--play)
+    play: Option<play::Play>,
 }
 
 fn auto_color(i: usize) -> Color32 {
@@ -235,6 +376,9 @@ fn shade(c: Color32, k: f32) -> Color32 {
     )
 }
 
+/// Light at the vertices of a model.
+type LightOf = Option<(Arc<Mesh>, Arc<Vec<f32>>)>;
+
 fn push_line(m: &mut egui::Mesh, a: Pos2, b: Pos2, w: f32, c: Color32) {
     let d = b - a;
     let l = d.length();
@@ -251,22 +395,16 @@ fn push_line(m: &mut egui::Mesh, a: Pos2, b: Pos2, w: f32, c: Color32) {
     m.add_triangle(i, i + 2, i + 3);
 }
 
-fn rgb(c: [f32; 3]) -> Color32 {
-    Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
+/// A drawing pin.
+fn paint_pin(p: &egui::Painter, c: Pos2, k: f32, col: Color32) {
+    let at = |x: f32, y: f32| c + Vec2::new(x, y) * k;
+    p.add(egui::Shape::convex_polygon(vec![at(-3.5, -7.0), at(3.5, -7.0), at(2.4, -1.5), at(-2.4, -1.5)], col, Stroke::NONE));
+    p.line_segment([at(-5.0, -1.0), at(5.0, -1.0)], Stroke::new(1.8 * k, col));
+    p.line_segment([at(0.0, -1.0), at(0.0, 7.0)], Stroke::new(1.5 * k, col));
 }
 
-#[derive(PartialEq)]
-struct HeapItem(f64, usize);
-impl Eq for HeapItem {}
-impl PartialOrd for HeapItem {
-    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(o))
-    }
-}
-impl Ord for HeapItem {
-    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-        o.0.partial_cmp(&self.0).unwrap_or(std::cmp::Ordering::Equal)
-    }
+fn rgb(c: [f32; 3]) -> Color32 {
+    Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
 }
 
 impl App {
@@ -286,20 +424,15 @@ impl App {
             });
         let auto = args.iter().any(|a| a == "--auto-seams");
         // the app opens empty; samples only on request
-        let (mesh, mut seam_list) = match which {
+        let (mesh, seam_list) = match which {
             Some(w) => mesh::sample(w),
             None => (Mesh::build("No model", Vec::new(), Vec::new()), Vec::new()),
         };
-        if auto {
-            let mut s = vec![false; mesh.edges.len()];
-            unfold::auto_seams_by_angle(&mesh, &mut s, 60.0);
-            seam_list.extend((0..s.len()).filter(|&e| s[e]));
-        }
+        let mesh = Arc::new(mesh);
         let mut app = App {
             seams: vec![false; mesh.edges.len()],
-            sel: vec![false; mesh.edges.len()],
+            surf: Arc::new(Surf::new(mesh.clone())),
             mesh,
-            active_edge: None,
             islands: Vec::new(),
             isl_sel: Vec::new(),
             tri_island: Vec::new(),
@@ -307,8 +440,9 @@ impl App {
             marks: Vec::new(),
             overlaps: Vec::new(),
             outside: Vec::new(),
+            crossed: Vec::new(),
             unfolded: false,
-            dirty: false,
+            shut: 0,
             live_unwrap: true,
             cam: Camera::default(),
             uv_center: [75.0, -40.0],
@@ -316,7 +450,7 @@ impl App {
             uv_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
             model_unit: Unit::Cm,
             unit: Unit::Cm,
-            fabric: FabricSettings { width: 150.0, margin: 1.0, allowance: 1.0, gap: 1.0, orient: Orient::KeepGrain, length: None },
+            fabric: FabricSettings { width: 150.0, margin: 1.0, allowance: 1.0, gap: 0.0, orient: Orient::KeepGrain, length: None, printer: pattern::Printer::default() },
             flat: FlatParams { iterations: 20, mix: 1.0 },
             auto_angle: 60.0,
             shade3: Shade3::Pieces,
@@ -327,12 +461,12 @@ impl App {
             show_wire2d: false,
             show_grain3d: true,
             show_letters3d: true,
+            show_seams: true,
+            show_nav_gizmo: true,
             emulate_mmb: false,
             tool: Tool::Select,
-            sel_mode: SelMode::Edge,
-            sym_on: false,
+            sym_on: true,
             sym_axis: 0,
-            sym_map: Vec::new(),
             show_tools: true,
             show_sidebar: true,
             tab: Tab::Pieces,
@@ -348,9 +482,6 @@ impl App {
             dir_pick: None,
             fabrics: vec![Fabric::new("Main fabric", PALETTE[11], 1.0)],
             fab_open: None,
-            path_preview: None,
-            path_color: Color32::from_rgb(0x2a, 0x9d, 0xff),
-            hover_twin: None,
             canvases: Vec::new(),
             sheets: Vec::new(),
             joins: Vec::new(),
@@ -359,27 +490,80 @@ impl App {
             copy_bad: Vec::new(),
             subd_stack: Vec::new(),
             subd_smooth: true,
+            bg_subd: None,
+            pack_job: None,
+            geo_keep: None,
+            grain_keep: Vec::new(),
+            calib: None,
             scale_target: [0.0; 3],
             scale_lock: true,
             show_side_len: false,
             show_bbox: false,
             fab_undo_open: false,
-            prev_mode: (Tool::Select, SelMode::Edge),
+            printer_dirty: false,
+            show_print: false,
+            show_fur: false,
+            cs: Default::default(),
+            drawing: None,
+            sel_curve: None,
+            sel_parts: (0, Vec::new()),
+            part_cache: Default::default(),
+            sel_point: None,
+            smooth_cache: Default::default(),
+            edit: None,
+            magnet: None,
+            hover_curve: None,
+            sel_opening: None,
+            loose: Vec::new(),
+            pieces_n: 0,
+            recut_ms: 0.0,
+            panel_rect: Rect::NOTHING,
+            path_cache: Default::default(),
+            center_cache: Default::default(),
+            markings: Vec::new(),
+            probe: None,
+            probe_set: None,
+            cut_cache: Default::default(),
+            fur_cache: Default::default(),
+            new_color: Color32::from_rgb(PALETTE[6][0], PALETTE[6][1], PALETTE[6][2]),
+            grain_lines: Vec::new(),
+            draw_mode: DrawMode::Draw,
+            print_job: 0,
+            print_zoom: 1.0,
             logo: None,
             drag3: Drag3::None,
             drag2: Drag2::None,
-            hover_edge: None,
             hover_piece: None,
             hover_area: Area::Other,
             fabric_len: 0.0,
             frame_uv_pending: true,
             project_path: None,
             shot,
+            capture: None,
+            saved: 0,
+            ask: None,
+            quitting: None,
+            quit_ok: false,
+            play: None,
         };
-        app.set_mesh_seams(seam_list);
+        app.set_mesh(app.mesh.clone(), seam_list);
+        if auto {
+            app.suggest_seams();
+        }
         let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+        app.play = arg("--play").and_then(|p| play::Play::load(&p));
         if let Some(p) = arg("--open") {
             app.open_path(std::path::Path::new(&p));
+        }
+        if let Some(n) = arg("--sync-subd").and_then(|v| v.parse::<usize>().ok()) {
+            for _ in 0..n {
+                let (new, _) = app.surf.mesh.subdivide(false);
+                app.apply_subdivision(new, false, false);
+            }
+        }
+        if args.iter().any(|a| a == "--demo-curves") {
+            app.demo_curves();
+            app.tool = Tool::Select;
         }
         if let Some(p) = arg("--save-project") {
             app.project_path = Some(p.into());
@@ -410,6 +594,16 @@ impl App {
             app.fab_open = Some(if app.fabrics[0].to_paper { 0 } else { 1 });
             app.repack_all();
         }
+        if args.iter().any(|a| a == "--accept-size") {
+            app.finish_import();
+        }
+        if args.iter().any(|a| a == "--demo-calibrate") {
+            let (m, _) = mesh::sample(Sample::Beanie);
+            app.calib = Some(calibrate::Calib::new(m, "beanie_scan".into(), Unit::Mm));
+        }
+        if args.iter().any(|a| a == "--demo-grain") {
+            app.demo_grain();
+        }
         if args.iter().any(|a| a == "--subdivide") {
             app.subdivide();
         }
@@ -426,8 +620,21 @@ impl App {
         if args.iter().any(|a| a == "--mirror-seams") {
             app.mirror_all_seams();
         }
+        if args.iter().any(|a| a == "--print-preview") {
+            app.show_print = true;
+        }
+        if let Some(p) = arg("--export-pdf") {
+            app.export_pdf(Some(p.into()));
+            eprintln!("{}", app.message);
+        }
+        if args.iter().any(|a| a == "--fur") {
+            for (k, fb) in app.fabrics.iter_mut().enumerate() {
+                fb.pile.length = if k == 0 { 1.5 } else { 4.0 };
+            }
+            app.show_fur = true;
+            app.fab_open = Some(0);
+        }
         if args.iter().any(|a| a == "--pieces-mode") {
-            app.sel_mode = SelMode::Piece;
             if let Some(s) = app.isl_sel.first_mut() {
                 *s = true;
             }
@@ -437,73 +644,125 @@ impl App {
 
     // ------------------------------------------------------------ model & state
 
-    fn set_mesh(&mut self, mesh: Mesh, seam_list: Vec<usize>) {
-        self.mesh = mesh;
-        self.subd_stack.clear();
-        self.undo.clear();
-        self.redo.clear();
+    /// Start with a new model. `seam_list`: mesh edges to cut (samples), turned into curves.
+    fn set_mesh(&mut self, mesh: Arc<Mesh>, seam_list: Vec<usize>) {
+        // pieces from photos do not belong to a model: they stay
+        let scans: Vec<Island> = self.islands.iter().filter(|i| i.scan.is_some()).cloned().collect();
+        self.reset_model(mesh);
+        self.islands = scans;
         self.project_path = None;
-        self.set_mesh_seams(seam_list);
-    }
-
-    fn set_mesh_seams(&mut self, seam_list: Vec<usize>) {
-        let ne = self.mesh.edges.len();
-        self.seams = vec![false; ne];
-        for e in seam_list {
-            self.seams[e] = true;
-        }
-        self.sel = vec![false; ne];
-        self.active_edge = None;
-        self.islands.clear();
-        self.isl_sel.clear();
-        self.tri_island = vec![(usize::MAX, 0); self.mesh.tris.len()];
-        self.chains.clear();
-        self.marks.clear();
-        self.unfolded = false;
-        self.sym_map.clear();
-        if self.sym_on {
-            self.sym_map = mesh::mirror_map(&self.mesh, self.sym_axis);
-        }
+        self.cs.curves = crate::drawn::from_edges(&self.surf, &seam_list, 0.0, &mut self.cs.next_group);
         let (lo, hi) = self.mesh.bounds();
         if self.mesh.pos.is_empty() {
             self.cam.frame([-30.0, -30.0, 0.0], [30.0, 30.0, 40.0]);
         } else {
             self.cam.frame(lo, hi);
         }
-        self.scale_target = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-        let has_open = (0..ne).any(|e| self.mesh.edge_tris[e].len() == 1);
-        let has_seams = self.seams.iter().any(|&s| s);
+        self.after_islands_changed();
+        self.recut(None);
         if self.mesh.polys.is_empty() {
             self.message = "Open a model to start: File ▸ Open (OBJ, STL, FBX or a saved project), or drop a file on the window".into();
-            self.fabric_len = 0.0;
-            self.after_islands_changed();
-        } else if has_seams || has_open {
-            self.unwrap_all(false);
         } else {
-            self.message = format!(
-                "{} is closed with no seams yet: cut seams (Seam tool, Ctrl E) or Seams ▸ Auto seams, then U ▸ Unwrap",
-                self.mesh.name
-            );
-            self.fabric_len = 0.0;
-            self.after_islands_changed();
+            self.message = format!("{} is unwrapped as it is · pick Draw (K) and draw on the model where you want to cut it{}", self.mesh.name, self.not_flat());
         }
         self.frame_uv_pending = true;
+        // pieces from photos that stayed are still work to save
+        self.saved = 0;
+        if self.islands.iter().all(|i| i.scan.is_none()) {
+            self.mark_saved();
+        }
     }
 
-    /// Swap in a changed model (subdivided, unsubdivided or scaled) keeping the seams given,
-    /// and each piece's name, fabric, direction and flip. `parent[p]` = a polygon of the old
-    /// model that new polygon p came from (or went into).
-    fn replace_mesh(&mut self, mesh: Mesh, seams: Vec<bool>, parent: Vec<usize>) {
+    /// Forget everything about the last model and show this one, uncut.
+    fn reset_model(&mut self, mesh: Arc<Mesh>) {
+        self.mesh = mesh.clone();
+        self.seams = vec![false; mesh.edges.len()];
+        self.subd_stack.clear();
+        self.cs = Default::default();
+        self.cs.poly_base = (0..mesh.polys.len()).collect();
+        self.set_base(mesh);
+        self.pieces_n = crate::drawn::piece_count(&self.mesh, &self.seams);
+        self.loose.clear();
+        self.drop_picks();
+        self.undo.clear();
+        self.redo.clear();
+        self.islands.clear();
+        self.isl_sel.clear();
+        self.probe = None;
+        self.probe_set = None;
+        self.chains.clear();
+        self.marks.clear();
+        self.unfolded = false;
+        self.shut = 0;
+        self.fabric_len = 0.0;
+        self.sync_scale_target();
+    }
+
+    /// Nothing is being drawn, dragged or picked any more.
+    fn drop_picks(&mut self) {
+        self.drawing = None;
+        self.edit = None;
+        self.magnet = None;
+        self.sel_curve = None;
+        self.sel_point = None;
+        self.sel_opening = None;
+        self.hover_curve = None;
+    }
+
+    fn sync_scale_target(&mut self) {
+        let (lo, hi) = self.mesh.bounds();
+        self.scale_target = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    }
+
+    /// A direction was given to this piece and it lies flat: every part of it has a clear grain,
+    /// which the pieces cut from it inherit.
+    fn has_grain_map(isl: &Island) -> bool {
+        isl.dir.is_some() && isl.scan.is_none() && isl.uv.len() == isl.vert_global.len() && isl.lies_flat()
+    }
+
+    /// Swap in the model cut again (or scaled) with its seams, keeping each piece's name,
+    /// fabric, direction and flip. `parent[p]` = polygon of the old model that new polygon p
+    /// came from. `show`: whether the pattern is shown.
+    fn replace_mesh(&mut self, mesh: Arc<Mesh>, seams: Vec<bool>, parent: Vec<usize>, show: bool) {
         let old = std::mem::replace(&mut self.mesh, mesh);
+        self.geo_keep = None;
+        if self.unfolded {
+            let (lo, hi) = old.bounds();
+            let q = (mesh::len(mesh::sub(hi, lo)) * 1e-6).max(1e-9);
+            let mut map = HashMap::new();
+            let mut spots = Vec::with_capacity(self.islands.len());
+            for (ii, isl) in self.islands.iter().enumerate() {
+                if isl.uv.len() != isl.vert_global.len() {
+                    spots.push((HashMap::new(), isl.offset));
+                    continue;
+                }
+                let (a, b) = isl.bbox_world();
+                let pts = isl.vert_global.iter().enumerate().filter_map(|(i, &v)| old.pos.get(v).map(|&p| (qkey(p, q), isl.world_uv(i)))).collect();
+                spots.push((pts, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]));
+                for (lt, &t) in isl.tris.iter().enumerate() {
+                    let (Some(tv), Some(c)) = (old.tris.get(t), isl.corner.get(lt)) else { continue };
+                    let ps = [old.pos[tv[0]], old.pos[tv[1]], old.pos[tv[2]]];
+                    let cen = mesh::scale(mesh::add(mesh::add(ps[0], ps[1]), ps[2]), 1.0 / 3.0);
+                    map.insert(qkey(cen, q), (ii, [(qkey(ps[0], q), isl.uv[c[0]]), (qkey(ps[1], q), isl.uv[c[1]]), (qkey(ps[2], q), isl.uv[c[2]])], lt));
+                }
+            }
+            self.geo_keep = Some(GeoKeep { q, map, counts: self.islands.iter().map(|i| i.tris.len()).collect(), spots });
+        }
         let mut poly_isl = vec![usize::MAX; old.polys.len()];
+        let mut poly_up: Vec<Option<mesh::V3>> = vec![None; old.polys.len()];
         for (ii, isl) in self.islands.iter().enumerate() {
-            for &t in &isl.tris {
+            let set = Self::has_grain_map(isl);
+            for (lt, &t) in isl.tris.iter().enumerate() {
                 if let Some(&p) = old.tri_poly.get(t) {
                     poly_isl[p] = ii;
+                    if set && poly_up[p].is_none() {
+                        poly_up[p] = isl.up_on(&old, lt);
+                    }
                 }
             }
         }
-        for isl in self.islands.iter_mut() {
+        self.grain_keep = self.mesh.tri_poly.iter().map(|&np| parent.get(np).and_then(|&op| poly_up.get(op)).copied().flatten()).collect();
+        for isl in self.islands.iter_mut().filter(|i| i.scan.is_none()) {
             isl.tris.clear();
             isl.uv.clear();
         }
@@ -514,25 +773,18 @@ impl App {
                 }
             }
         }
-        self.islands.retain(|i| !i.tris.is_empty());
-        let ne = self.mesh.edges.len();
         self.seams = seams;
-        self.seams.resize(ne, false);
-        self.sel = vec![false; ne];
-        self.active_edge = None;
-        self.hover_edge = None;
-        self.hover_twin = None;
-        self.path_preview = None;
-        self.sym_map.clear();
-        let (lo, hi) = self.mesh.bounds();
-        self.scale_target = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-        if self.unfolded {
+        self.seams.resize(self.mesh.edges.len(), false);
+        if show {
             self.unwrap_all_ex(false, true);
         } else {
-            self.islands.clear();
+            self.geo_keep = None;
+            self.grain_keep.clear();
+            self.islands.retain(|i| i.scan.is_some());
             self.isl_sel.clear();
+            self.unfolded = false;
             self.after_islands_changed();
-            self.chains = pattern::seam_chains(&self.mesh, &self.seams);
+            self.fabric_len = 0.0;
         }
     }
 
@@ -545,50 +797,99 @@ impl App {
             self.message = "The model is already very dense: subdividing again would make it too heavy".into();
             return;
         }
-        let (new, ep) = self.mesh.subdivide(self.subd_smooth);
-        // each old seam becomes its two halves
-        let mut seams = vec![false; new.edges.len()];
-        for e in 0..self.mesh.edges.len() {
-            if !(self.seams[e] && self.mesh.edge_real[e]) {
-                continue;
-            }
-            let [a, b] = self.mesh.edges[e];
-            if let Some(&m) = ep.get(&(a.min(b), a.max(b))) {
-                for (x, y) in [(a, m), (m, b)] {
-                    if let Some(id) = new.edge_id(x, y) {
-                        seams[id] = true;
-                    }
+        let smooth = self.subd_smooth;
+        self.start_bg_subd(1, smooth, false);
+    }
+
+    /// Refine the surface in the background: `levels` subdivisions (auto: until the model is
+    /// dense enough for drawn lines to cut it cleanly). The window keeps working meanwhile.
+    pub(super) fn start_bg_subd(&mut self, levels: usize, smooth: bool, auto: bool) {
+        if self.bg_subd.is_some() || self.mesh.polys.is_empty() {
+            return;
+        }
+        let start = self.surf.mesh.clone();
+        let first = start.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut cur: Arc<Mesh> = first;
+            for _ in 0..levels {
+                if auto && cur.polys.len() >= AUTO_SUBD_FACES {
+                    break;
                 }
+                if cur.polys.len() * 4 > 150_000 {
+                    break;
+                }
+                let (new, _) = cur.subdivide(smooth);
+                out.push(new.clone());
+                cur = Arc::new(new);
+            }
+            let _ = tx.send(out);
+        });
+        self.bg_subd = Some(BgSubd { rx, start, smooth, auto });
+    }
+
+    /// Apply a finished background subdivision (when the model did not change meanwhile).
+    pub(super) fn poll_bg_subd(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.bg_subd else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        if self.edit.is_some() || self.drawing.as_ref().is_some_and(|d| !d.stroke.is_empty()) {
+            return;
+        }
+        let levels = match job.rx.try_recv() {
+            Ok(l) => l,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Vec::new(),
+        };
+        let job = self.bg_subd.take().unwrap();
+        if !Arc::ptr_eq(&job.start, &self.surf.mesh) {
+            // the model changed while refining: start again from the new one
+            if job.auto {
+                self.start_bg_subd(4, job.smooth, true);
+            }
+            return;
+        }
+        if levels.is_empty() {
+            if !job.auto {
+                self.message = "The model is already very dense: subdividing again would make it too heavy".into();
+            }
+            return;
+        }
+        let keep_msg = self.message.clone();
+        let clean = job.auto && !self.unsaved();
+        for new in levels {
+            self.apply_subdivision(new, job.smooth, !job.auto);
+        }
+        if job.auto {
+            self.message = format!("{keep_msg} · surface refined in the background ({} faces)", self.mesh.polys.len());
+            if clean {
+                self.mark_saved();
             }
         }
-        let parent: Vec<usize> = self.mesh.polys.iter().enumerate().flat_map(|(pi, p)| std::iter::repeat(pi).take(p.len())).collect();
-        let s = self.snapshot_geo();
-        self.push_snapshot(s);
-        self.subd_stack.push((self.mesh.clone(), ep));
-        self.replace_mesh(new, seams, parent);
-        self.message = format!("Subdivided ({}) · {} faces · seams kept", if self.subd_smooth { "smooth" } else { "simple" }, self.mesh.polys.len());
+    }
+
+    /// Go one level up: the curves move onto the finer model and cut it again.
+    fn apply_subdivision(&mut self, new: Mesh, smooth: bool, undo: bool) {
+        if undo {
+            self.push_undo();
+        }
+        let old = self.surf.mesh.clone();
+        // every corner of an old polygon became one new polygon, in order
+        let map: Vec<usize> = old.polys.iter().enumerate().flat_map(|(pi, p)| std::iter::repeat_n(pi, p.len())).collect();
+        self.subd_stack.push(old);
+        self.rebase(Arc::new(new), &map);
+        self.message = format!("Subdivided ({}) · {} faces · seams kept", if smooth { "smooth" } else { "simple" }, self.surf.mesh.polys.len());
     }
 
     fn unsubdivide(&mut self) {
-        let before = self.snapshot_geo();
-        let Some((low, ep)) = self.subd_stack.pop() else {
+        let before = self.snapshot();
+        let Some(low) = self.subd_stack.pop() else {
             self.message = "Nothing to go back to: unsubdivide returns to levels made with Subdivide".into();
             return;
         };
-        // a lower edge is a seam when either of its halves was cut
-        let mut seams = vec![false; low.edges.len()];
-        for e in 0..low.edges.len() {
-            if !low.edge_real[e] {
-                continue;
-            }
-            let [a, b] = low.edges[e];
-            if let Some(&m) = ep.get(&(a.min(b), a.max(b))) {
-                seams[e] = [(a, m), (m, b)].iter().any(|&(x, y)| self.mesh.edge_id(x, y).map(|id| self.seams[id]).unwrap_or(false));
-            }
-        }
         self.push_snapshot(before);
         let mut start = 0;
-        let parent: Vec<usize> = low
+        let map: Vec<usize> = low
             .polys
             .iter()
             .map(|p| {
@@ -597,8 +898,8 @@ impl App {
                 s
             })
             .collect();
-        self.replace_mesh(low, seams, parent);
-        self.message = format!("Back one level · {} faces · seams kept", self.mesh.polys.len());
+        self.rebase(low, &map);
+        self.message = format!("Back one level · {} faces · seams kept", self.surf.mesh.polys.len());
     }
 
     /// Scale the model so its bounding box gets the target size.
@@ -618,29 +919,44 @@ impl App {
         if s.iter().all(|v| (v - 1.0).abs() < 1e-9) {
             return;
         }
-        let before = self.snapshot_geo();
-        self.push_snapshot(before);
-        let new = self.mesh.scaled(s, c);
-        for (m, _) in self.subd_stack.iter_mut() {
-            *m = m.scaled(s, c);
+        self.push_undo();
+        for m in self.subd_stack.iter_mut() {
+            *m = Arc::new(m.scaled(s, c));
         }
-        let seams = self.seams.clone();
-        let parent: Vec<usize> = (0..self.mesh.polys.len()).collect();
-        self.replace_mesh(new, seams, parent);
+        // curves sit on the uncut model by triangle and weights: scaling keeps them in place
+        let base = Arc::new(self.surf.mesh.scaled(s, c));
+        self.set_base(base);
+        for h in self.cs.curves.iter_mut().flat_map(|c| c.handles.iter_mut()) {
+            if let Some((a, b)) = h.set.as_mut() {
+                for k in 0..3 {
+                    a[k] *= s[k];
+                    b[k] *= s[k];
+                }
+            }
+        }
+        for a in self.islands.iter_mut().filter_map(|i| i.grain_at.as_mut()) {
+            for k in 0..3 {
+                a[k] = c[k] + (a[k] - c[k]) * s[k];
+            }
+        }
+        self.drawing = None;
+        self.recut(None);
+        self.sync_scale_target();
         let (lo, hi) = self.mesh.bounds();
         self.cam.frame(lo, hi);
         self.message = format!("Model is now {} × {} × {}", self.fmt_len(hi[0] - lo[0]), self.fmt_len(hi[1] - lo[1]), self.fmt_len(hi[2] - lo[2]));
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { seams: self.seams.clone(), islands: self.islands.clone(), unfolded: self.unfolded, fabrics: self.fabrics.clone(), geo: None }
-    }
-
-    /// A snapshot that also keeps the model itself (before subdividing or scaling).
-    fn snapshot_geo(&self) -> Snapshot {
-        let mut s = self.snapshot();
-        s.geo = Some(Box::new((self.mesh.clone(), self.subd_stack.clone())));
-        s
+        Snapshot {
+            mesh: self.mesh.clone(),
+            subd: self.subd_stack.clone(),
+            cs: self.cs.clone(),
+            seams: self.seams.clone(),
+            islands: self.islands.clone(),
+            unfolded: self.unfolded,
+            fabrics: self.fabrics.clone(),
+        }
     }
 
     fn push_undo(&mut self) {
@@ -653,39 +969,44 @@ impl App {
         if self.undo.len() > UNDO_STEPS {
             self.undo.remove(0);
         }
+        let mut faces = 0;
+        let mut keep = self.undo.len();
+        for i in (0..self.undo.len()).rev() {
+            if self.undo.get(i + 1).is_none_or(|n| !Arc::ptr_eq(&n.mesh, &self.undo[i].mesh)) {
+                faces += self.undo[i].mesh.tris.len();
+            }
+            if faces > UNDO_FACES && self.undo.len() - i > 20 {
+                break;
+            }
+            keep = i;
+        }
+        self.undo.drain(..keep);
         self.redo.clear();
     }
 
     fn restore(&mut self, s: Snapshot) {
-        if let Some(g) = s.geo {
-            let (m, stack) = *g;
-            self.mesh = m;
-            self.subd_stack = stack;
-            let ne = self.mesh.edges.len();
-            self.sel = vec![false; ne];
-            self.active_edge = None;
-            self.hover_edge = None;
-            self.hover_twin = None;
-            self.path_preview = None;
-            self.sym_map.clear();
-            let (lo, hi) = self.mesh.bounds();
-            self.scale_target = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        self.drop_picks();
+        self.mesh = s.mesh;
+        self.subd_stack = s.subd;
+        self.cs = s.cs;
+        if let Some(b) = self.cs.base.clone().filter(|b| !Arc::ptr_eq(b, &self.surf.mesh)) {
+            self.set_base(b);
         }
-        if s.seams.len() == self.mesh.edges.len() {
-            self.seams = s.seams;
-        }
+        self.seams = s.seams;
         self.islands = s.islands;
         self.unfolded = s.unfolded;
         if !s.fabrics.is_empty() {
             self.fabrics = s.fabrics;
         }
         self.isl_sel = vec![false; self.islands.len()];
+        self.sync_scale_target();
+        self.curves_restored();
         self.after_islands_changed();
     }
 
     fn do_undo(&mut self) {
         if let Some(s) = self.undo.pop() {
-            let cur = if s.geo.is_some() { self.snapshot_geo() } else { self.snapshot() };
+            let cur = self.snapshot();
             self.redo.push(cur);
             self.restore(s);
             self.message = format!("Undo ({} more)", self.undo.len());
@@ -694,7 +1015,7 @@ impl App {
 
     fn do_redo(&mut self) {
         if let Some(s) = self.redo.pop() {
-            let cur = if s.geo.is_some() { self.snapshot_geo() } else { self.snapshot() };
+            let cur = self.snapshot();
             self.undo.push(cur);
             self.restore(s);
             self.message = "Redo".into();
@@ -707,14 +1028,38 @@ impl App {
             self.fabrics.push(Fabric::new("Main fabric", PALETTE[11], self.fabric.allowance));
         }
         let n = self.fabrics.len();
+        // sides cut along a relief seam have their own allowance
+        let mut relief: Vec<bool> = Vec::new();
+        for (e, _) in self.cs.seam_tags().filter(|x| x.1 == crate::drawn::Tag::Relief) {
+            relief.resize(self.mesh.edges.len(), false);
+            if let Some(x) = relief.get_mut(e) {
+                *x = true;
+            }
+        }
         for isl in self.islands.iter_mut() {
             if isl.fabric >= n {
                 isl.fabric = 0;
             }
             let fb = &self.fabrics[isl.fabric];
             isl.color = Some(fb.color);
-            isl.allow = Some(fb.allowance);
+            isl.allow = Some(if isl.scan.as_ref().is_some_and(|s| s.cut) { 0.0 } else { fb.allowance });
+            isl.relief_allow = fb.relief;
+            isl.relief.clear();
+            if !relief.is_empty() {
+                isl.relief.extend(isl.bedges.iter().filter(|b| relief.get(b.2) == Some(&true)).map(|b| (b.0, b.1)));
+                isl.relief.sort_unstable();
+            }
         }
+    }
+
+    /// Name for files and printed sheets.
+    fn title(&self) -> String {
+        if self.mesh.polys.is_empty() { "Photo pattern".into() } else { self.mesh.name.clone() }
+    }
+
+    /// There is something on the fabric: pieces of the model, or pieces from photos.
+    fn has_pattern(&self) -> bool {
+        !self.islands.is_empty()
     }
 
     fn after_islands_changed(&mut self) {
@@ -730,11 +1075,14 @@ impl App {
         }
         self.chains = pattern::seam_chains(&self.mesh, &self.seams);
         self.marks = pattern::seam_marks(&self.islands, &self.chains);
+        self.markings = curves::marking_segments(&self.mesh, &self.islands, &self.tri_island, &self.cs.mark);
+        self.scan_marks();
+        self.grain_lines = (0..self.islands.len()).filter_map(|i| self.grain_line(i).map(|l| (i, l))).collect();
         self.refresh_canvases();
         let (o, out) = pattern::check_layout(&self.islands, &self.fabric, &self.canvases);
         self.overlaps = o;
         self.outside = out;
-        self.dirty = false;
+        self.crossed = self.islands.iter().map(pattern::self_cross).collect();
     }
 
     /// Unwrap every piece. `keep` keeps pieces whose faces did not change exactly where they
@@ -743,17 +1091,38 @@ impl App {
         if undo {
             self.push_undo();
         }
-        let added = unfold::ensure_flat_pieces(&self.mesh, &mut self.seams);
-        let old = std::mem::take(&mut self.islands);
+        let tm = std::env::var("FP_TIME").is_ok();
+        let t0 = std::time::Instant::now();
+        if self.cs.open_anyway {
+            unfold::ensure_flat_pieces(&self.mesh, &mut self.seams);
+        }
+        if tm { eprintln!("  ensure_flat {:?}", t0.elapsed()); }
+        let geo = self.geo_keep.take().filter(|_| keep);
+        let (old, scans): (Vec<Island>, Vec<Island>) = std::mem::take(&mut self.islands).into_iter().partition(|i| i.scan.is_none());
         let mut old_of_tri = vec![usize::MAX; self.mesh.tris.len()];
+        let mut up = std::mem::take(&mut self.grain_keep);
+        up.resize(self.mesh.tris.len(), None);
         for (oi, isl) in old.iter().enumerate() {
-            for &t in &isl.tris {
+            let set = Self::has_grain_map(isl);
+            for (lt, &t) in isl.tris.iter().enumerate() {
                 old_of_tri[t] = oi;
+                if set {
+                    up[t] = isl.up_on(&self.mesh, lt);
+                }
             }
         }
+        let t0 = std::time::Instant::now();
         let mut islands = unfold::build_islands(&self.mesh, &self.seams);
+        // a part closed all around has no flat shape until a line opens it
+        let all = islands.len();
+        islands.retain(|i| !i.loops.is_empty());
+        self.shut = all - islands.len();
+        if tm { eprintln!("  build_islands {:?}", t0.elapsed()); }
+        let t0 = std::time::Instant::now();
         let mut kept = vec![false; islands.len()];
         let mut matched = vec![false; islands.len()];
+        let mut from = vec![usize::MAX; islands.len()];
+        let mut stay: Vec<Option<usize>> = vec![None; islands.len()];
         let mut name_taken = vec![false; old.len()];
         // largest pieces first claim the old names
         let mut order: Vec<usize> = (0..islands.len()).collect();
@@ -771,11 +1140,16 @@ impl App {
                 continue;
             }
             let o = &old[oi];
-            let same = keep && n == islands[ni].tris.len() && n == o.tris.len() && o.uv.len() == islands[ni].uv.len();
+            let same = (keep || o.pin) && n == islands[ni].tris.len() && n == o.tris.len() && o.uv.len() == islands[ni].uv.len();
             let isl = &mut islands[ni];
             isl.fabric = o.fabric;
             isl.dir = o.dir;
-            if !name_taken[oi] {
+            isl.grain3 = o.grain3;
+            isl.grain_at = o.grain_at;
+            isl.grain = o.grain;
+            isl.pin = o.pin;
+            let first = !name_taken[oi];
+            if first {
                 isl.name = o.name.clone();
                 name_taken[oi] = true;
             }
@@ -786,30 +1160,123 @@ impl App {
                 isl.mirror = o.mirror;
                 isl.stretch = o.stretch.clone();
                 isl.paper = o.paper;
+                isl.sort_loops();
                 kept[ni] = true;
+            } else if let Some(g) = geo.as_ref().filter(|g| g.counts.get(oi) == Some(&isl.tris.len())) {
+                // same faces after the model was cut again elsewhere: keep its flat shape
+                if Self::restore_shape(&self.mesh, isl, oi, g, o) {
+                    isl.angle = o.angle;
+                    isl.offset = o.offset;
+                    isl.mirror = o.mirror;
+                    isl.paper = o.paper;
+                    isl.sort_loops();
+                    kept[ni] = true;
+                } else {
+                    isl.mirror = o.mirror;
+                }
             } else {
                 // a piece keeps the side it was flipped to
                 isl.mirror = o.mirror;
             }
+            if first && !kept[ni] && (geo.is_some() || o.pin) {
+                // reshaped: it stays where it was on the fabric
+                stay[ni] = Some(oi);
+                isl.angle = o.angle;
+                isl.offset = o.offset;
+                isl.paper = o.paper;
+            }
             matched[ni] = true;
+            from[ni] = oi;
         }
         for (i, isl) in islands.iter_mut().enumerate() {
             if !matched[i] {
                 // a brand new piece: flipped if its fabric asks for it
                 isl.mirror = self.fabrics.get(isl.fabric).map(|f| f.auto_flip).unwrap_or(false);
             }
-            if !kept[i] {
-                unfold::flatten(&self.mesh, isl, &self.flat);
+        }
+        // the pieces to unwrap are flattened side by side, one per processor core
+        {
+            let (mesh, flat) = (&self.mesh, &self.flat);
+            let mut todo: Vec<&mut Island> = islands.iter_mut().enumerate().filter(|(i, _)| !kept[*i]).map(|(_, isl)| isl).collect();
+            todo.sort_by_key(|isl| std::cmp::Reverse(isl.tris.len()));
+            let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16);
+            let mut lanes: Vec<Vec<&mut Island>> = (0..cores).map(|_| Vec::new()).collect();
+            let mut load = vec![0usize; cores];
+            for isl in todo {
+                let k = (0..cores).min_by_key(|&k| load[k]).unwrap();
+                load[k] += isl.tris.len();
+                lanes[k].push(isl);
+            }
+            std::thread::scope(|sc| {
+                for lane in lanes.into_iter().filter(|l| !l.is_empty()) {
+                    sc.spawn(move || {
+                        for isl in lane {
+                            unfold::flatten(mesh, isl, flat);
+                        }
+                    });
+                }
+            });
+        }
+        // a grain that was set stays on the model: the new flat piece is turned to it
+        for (i, isl) in islands.iter_mut().enumerate().filter(|(i, isl)| !kept[*i] && isl.dir.is_some()) {
+            let m = &self.mesh;
+            let drawn = isl.grain3.and_then(|g| isl.angle_for_grain(m, g, isl.grain_at));
+            // where it was drawn it is read there. A piece cut off from that place takes the way
+            // the fabric ran along it before the cut
+            let here = isl.grain_at.is_some_and(|at| isl.gap_to(m, at) < self.surf.diag * 0.005);
+            let ran = if here && drawn.is_some() { None } else { isl.angle_for(m, None, &|t| up[t].filter(|_| old_of_tri[t] == from[i])) };
+            let Some(d) = ran.or(drawn) else { continue };
+            isl.dir = Some(d);
+            isl.angle = d.to_radians();
+            if isl.grain3.is_some() && ran.is_some() {
+                // its own arrow, in its middle
+                if let Some((lt, w)) = isl.spot(m, None) {
+                    if let Some(g) = isl.up_on(m, lt) {
+                        (isl.grain3, isl.grain_at) = (Some(g), Some(isl.on_model(m, lt, w)));
+                    }
+                }
             }
         }
+        // reshaped pieces go back over their old place, point by point where the shape is the same
+        if let Some(g) = &geo {
+            for (i, isl) in islands.iter_mut().enumerate() {
+                let Some((pts, mid)) = stay[i].and_then(|oi| g.spots.get(oi)) else { continue };
+                let (mut d, mut n) = ([0.0, 0.0], 0.0);
+                for (k, &v) in isl.vert_global.iter().enumerate() {
+                    if let Some(w) = pts.get(&qkey(self.mesh.pos[v], g.q)) {
+                        let u = isl.world_uv(k);
+                        d = [d[0] + w[0] - u[0], d[1] + w[1] - u[1]];
+                        n += 1.0;
+                    }
+                }
+                if n < 3.0 {
+                    let (a, b) = isl.bbox_world();
+                    d = [mid[0] - (a[0] + b[0]) * 0.5, mid[1] - (a[1] + b[1]) * 0.5];
+                    n = 1.0;
+                }
+                isl.offset = [isl.offset[0] + d[0] / n, isl.offset[1] + d[1] / n];
+            }
+        }
+        // the pieces from photos follow, as they are
+        kept.extend(scans.iter().map(|_| true));
+        stay.extend(scans.iter().map(|_| None));
+        islands.extend(scans);
+        if tm { eprintln!("  match+flatten {:?} (kept {}/{})", t0.elapsed(), kept.iter().filter(|k| **k).count(), kept.len()); }
+        let t0 = std::time::Instant::now();
         self.islands = islands;
         self.isl_sel = vec![false; self.islands.len()];
-        let fresh: Vec<bool> = kept.iter().map(|k| !k).collect();
-        let any_kept = kept.iter().any(|&k| k);
+        let fresh: Vec<bool> = (0..kept.len()).map(|i| !kept[i] && stay[i].is_none()).collect();
+        let any_kept = fresh.iter().any(|&f| !f);
         self.sync_fabrics();
         self.canvases = pattern::pack(&mut self.islands, &self.fabric, &mut self.fabrics, &self.canvases, if keep && any_kept { Some(&fresh) } else { None });
-        self.unfolded = true;
+        for i in (0..stay.len()).filter(|&i| stay[i].is_some()) {
+            pattern::settle_piece(&mut self.islands, &self.fabric, &self.canvases, i);
+        }
+        self.unfolded = self.islands.iter().any(|i| i.scan.is_none());
+        if tm { eprintln!("  pack {:?}", t0.elapsed()); }
+        let t0 = std::time::Instant::now();
         self.after_islands_changed();
+        if tm { eprintln!("  after {:?}", t0.elapsed()); }
         let worst = self.worst_stretch();
         self.message = format!(
             "Unwrapped {} piece{} · fabric needed {} · largest length change {:.1}%{}",
@@ -817,12 +1284,55 @@ impl App {
             if self.islands.len() == 1 { "" } else { "s" },
             self.fabric_size_text(),
             worst * 100.0,
-            if added > 0 { format!(" · added {added} seam edges so every piece lies flat") } else { String::new() }
+            self.not_flat()
         );
     }
 
+    /// Copy the flat shape of old piece `oi` onto `isl` when every face matches by position.
+    fn restore_shape(m: &Mesh, isl: &mut Island, oi: usize, g: &GeoKeep, old: &Island) -> bool {
+        let mut uv: Vec<Option<V2>> = vec![None; isl.vert_global.len()];
+        let mut stretch = vec![1.0; isl.tris.len()];
+        for (lt, &t) in isl.tris.iter().enumerate() {
+            let tv = m.tris[t];
+            let ps = [m.pos[tv[0]], m.pos[tv[1]], m.pos[tv[2]]];
+            let cen = mesh::scale(mesh::add(mesh::add(ps[0], ps[1]), ps[2]), 1.0 / 3.0);
+            let Some((ii, corners, lt_old)) = g.map.get(&qkey(cen, g.q)) else { return false };
+            if *ii != oi {
+                return false;
+            }
+            for k in 0..3 {
+                let pk = qkey(ps[k], g.q);
+                let Some((_, w)) = corners.iter().find(|c| c.0 == pk) else { return false };
+                let v = isl.corner[lt][k];
+                match uv[v] {
+                    Some(u) if (u[0] - w[0]).abs() + (u[1] - w[1]).abs() > 1e-6 => return false,
+                    _ => uv[v] = Some(*w),
+                }
+            }
+            stretch[lt] = old.stretch.get(*lt_old).copied().unwrap_or(1.0);
+        }
+        if uv.iter().any(|u| u.is_none()) {
+            return false;
+        }
+        isl.uv = uv.into_iter().map(|u| u.unwrap()).collect();
+        isl.stretch = stretch;
+        true
+    }
+
+    /// Unwrap on request, as the model is: only the person's own lines cut it.
     fn unwrap_all(&mut self, undo: bool) {
-        self.unwrap_all_ex(undo, false);
+        if self.mesh.polys.is_empty() {
+            return;
+        }
+        if self.unfolded {
+            self.unwrap_all_ex(undo, false);
+            return;
+        }
+        if undo {
+            self.push_undo();
+        }
+        self.unfolded = true;
+        self.recut(None);
     }
 
     fn optimize_all(&mut self) {
@@ -849,7 +1359,7 @@ impl App {
     }
 
     fn pack_all(&mut self) {
-        if !self.unfolded {
+        if !self.has_pattern() {
             return;
         }
         self.push_undo();
@@ -858,110 +1368,11 @@ impl App {
         } else {
             None
         };
-        self.canvases = pattern::pack(&mut self.islands, &self.fabric, &mut self.fabrics, &self.canvases, only.as_deref());
-        self.after_islands_changed();
-        self.message = format!("Packed · fabric needed {}", self.fabric_size_text());
+        self.start_pack(only, None);
     }
 
     fn worst_stretch(&self) -> f64 {
         self.islands.iter().flat_map(|i| i.stretch.iter()).map(|&s| (s - 1.0).abs()).fold(0.0, f64::max)
-    }
-
-    fn ensure_sym_map(&mut self) {
-        if self.sym_map.len() != self.mesh.pos.len() {
-            self.sym_map = mesh::mirror_map(&self.mesh, self.sym_axis);
-        }
-    }
-
-    /// The edge on the other side of the mirror plane (None when it has no twin or is on the plane).
-    fn mirror_edge(&self, e: usize) -> Option<usize> {
-        let [a, b] = self.mesh.edges[e];
-        let (ma, mb) = (self.sym_map.get(a).copied().flatten()?, self.sym_map.get(b).copied().flatten()?);
-        let me = self.mesh.edge_id(ma, mb)?;
-        if me == e || !self.mesh.edge_real[me] {
-            None
-        } else {
-            Some(me)
-        }
-    }
-
-    /// Set a seam, and its mirror twin when symmetry is on.
-    fn set_seam(&mut self, e: usize, on: bool) {
-        if !self.mesh.edge_real[e] {
-            return;
-        }
-        self.seams[e] = on;
-        if self.sym_on {
-            if self.sym_map.len() != self.mesh.pos.len() {
-                self.sym_map = mesh::mirror_map(&self.mesh, self.sym_axis);
-            }
-            let [a, b] = self.mesh.edges[e];
-            if let (Some(ma), Some(mb)) = (self.sym_map[a], self.sym_map[b]) {
-                if let Some(me) = self.mesh.edge_id(ma, mb) {
-                    if self.mesh.edge_real[me] {
-                        self.seams[me] = on;
-                    }
-                }
-            }
-        }
-    }
-
-    fn mirror_all_seams(&mut self) {
-        self.push_undo();
-        self.sym_map = mesh::mirror_map(&self.mesh, self.sym_axis);
-        let was = self.sym_on;
-        self.sym_on = true;
-        let list: Vec<usize> = (0..self.seams.len()).filter(|&e| self.seams[e]).collect();
-        for e in list {
-            self.set_seam(e, true);
-        }
-        self.sym_on = was;
-        let matched = self.sym_map.iter().filter(|m| m.is_some()).count();
-        self.seams_changed();
-        self.message = format!("Copied seams to the other side ({}/{} points have a mirror twin) · {}", matched, self.mesh.pos.len(), self.message);
-    }
-
-    fn seams_changed(&mut self) {
-        self.dirty = true;
-        if self.live_unwrap {
-            self.unwrap_all_ex(false, true);
-        } else {
-            self.chains = pattern::seam_chains(&self.mesh, &self.seams);
-            self.message = "Seams changed · press U ▸ Unwrap to update the pattern".into();
-        }
-    }
-
-    fn mark_selected(&mut self, on: bool) {
-        let list: Vec<usize> = (0..self.sel.len()).filter(|&e| self.sel[e] && self.mesh.edge_real[e]).collect();
-        if list.is_empty() {
-            self.message = "Select edges first (click, Alt click for a loop, Ctrl click for a path)".into();
-            return;
-        }
-        self.push_undo();
-        let n = list.len();
-        for e in list {
-            self.set_seam(e, on);
-        }
-        self.seams_changed();
-        if !self.live_unwrap {
-            self.message = format!("{} {n} edges · press U ▸ Unwrap", if on { "Marked" } else { "Cleared" });
-        }
-    }
-
-    fn clear_all_seams(&mut self) {
-        self.push_undo();
-        self.seams.iter_mut().for_each(|s| *s = false);
-        self.islands.clear();
-        self.unfolded = false;
-        self.after_islands_changed();
-        self.message = "All seams cleared".into();
-    }
-
-    fn auto_seams(&mut self) {
-        self.push_undo();
-        let n = unfold::auto_seams_by_angle(&self.mesh, &mut self.seams, self.auto_angle);
-        self.seams_changed();
-        self.message = format!("Auto seams: {n} edges sharper than {:.0}° · {}", self.auto_angle, self.message);
     }
 
     fn fmt_len(&self, cm: f64) -> String {
@@ -1042,7 +1453,7 @@ impl App {
         }
         self.canvases = new;
         // pieces new to a fabric with a paper copy get their copy laid out
-        if self.unfolded {
+        if self.has_pattern() {
             for k in 0..self.fabrics.len() {
                 if self.fabrics[k].has_preview() && self.islands.iter().any(|i| i.fabric == k && i.paper.is_none()) {
                     pattern::pack_copies(&mut self.islands, &self.fabric, &mut self.fabrics, &self.canvases, k, true);
@@ -1113,7 +1524,7 @@ impl App {
             let (s, co) = (c.angle - isl.angle).sin_cos();
             let rot = |v: V2| [co * v[0] - s * v[1], s * v[0] + co * v[1]];
             let d = rot([mk.pos[0] - isl.offset[0], mk.pos[1] - isl.offset[1]]);
-            out.push(Mark { island: mk.island, pos: [d[0] + c.offset[0], d[1] + c.offset[1]], normal: rot(mk.normal), label: mk.label.clone() });
+            out.push(Mark { island: mk.island, pos: [d[0] + c.offset[0], d[1] + c.offset[1]], normal: rot(mk.normal), label: mk.label.clone(), edge: mk.edge });
         }
         out
     }
@@ -1137,7 +1548,33 @@ impl App {
 
     // ------------------------------------------------------------ piece edits
 
+    /// Grain tool: the grain of piece i (only that piece) runs along `g` where it was drawn.
+    fn set_piece_grain(&mut self, i: usize, g: mesh::V3, at: Option<mesh::V3>) -> Option<f64> {
+        let d = self.islands.get(i)?.angle_for_grain(&self.mesh, g, at)?;
+        let isl = &mut self.islands[i];
+        (isl.grain3, isl.grain_at, isl.grain) = (Some(g), at, true);
+        self.set_piece_dir_ex(i, Some(d));
+        Some(d)
+    }
+
+    /// A direction typed in by hand sets the grain; None goes back to no grain set.
     fn set_piece_dir(&mut self, i: usize, dir: Option<f64>) {
+        if let Some(isl) = self.islands.get_mut(i) {
+            isl.grain = dir.is_some();
+            isl.grain3 = None;
+            isl.grain_at = None;
+        }
+        self.set_piece_dir_ex(i, dir);
+    }
+
+    /// The piece was turned on the fabric: a grain that was set turns on the model with it.
+    fn grain_follows(&mut self, i: usize) {
+        let Some(isl) = self.islands.get(i) else { return };
+        let g = isl.grain3.and(isl.spot(&self.mesh, isl.grain_at)).and_then(|(lt, _)| self.grain_dir(isl.tris[lt]));
+        self.islands[i].grain3 = g;
+    }
+
+    fn set_piece_dir_ex(&mut self, i: usize, dir: Option<f64>) {
         let dir = dir.map(|d| d.rem_euclid(360.0));
         self.islands[i].dir = dir;
         let angle = match dir {
@@ -1192,6 +1629,10 @@ impl App {
         self.push_undo();
         self.sync_fabrics();
         self.refresh_canvases();
+        // with the mirror on the pieces on the other side follow
+        let both = self.with_twins(ids);
+        let more = both.len() > ids.len();
+        let ids = &both[..];
         for &i in ids {
             if i < self.islands.len() && self.islands[i].fabric != k {
                 self.islands[i].fabric = k;
@@ -1207,10 +1648,11 @@ impl App {
         }
         self.settle(ids);
         self.message = format!(
-            "{} piece{} now cut from {}",
+            "{} piece{} now cut from {}{}",
             ids.len(),
             if ids.len() == 1 { "" } else { "s" },
-            self.fabrics[k].name
+            self.fabrics[k].name,
+            if more { " · the other side too (Mirror is on)" } else { "" }
         );
     }
 
@@ -1227,7 +1669,9 @@ impl App {
     fn rotate_piece_90(&mut self, i: usize) {
         self.push_undo();
         let a = (self.islands[i].angle.to_degrees() + 90.0).rem_euclid(360.0);
-        self.set_piece_dir(i, Some(a));
+        self.set_piece_dir_ex(i, Some(a));
+        self.grain_follows(i);
+        self.mirror_grain(&[i]);
     }
 
     fn start_rename(&mut self) {
@@ -1245,108 +1689,26 @@ impl App {
 
     // ------------------------------------------------------------ selection helpers
 
-    fn other_vert(&self, e: usize, v: usize) -> usize {
-        let [a, b] = self.mesh.edges[e];
-        if a == v {
-            b
-        } else {
-            a
-        }
+    fn select_all_toggle(&mut self) {
+        let all = self.isl_sel.iter().all(|&s| s);
+        self.isl_sel.iter_mut().for_each(|s| *s = !all);
     }
 
-    fn edge_loop(&self, e0: usize) -> Vec<usize> {
-        let m = &self.mesh;
-        let mut out = vec![e0];
-        for side in 0..2 {
-            let mut e = e0;
-            let mut v = m.edges[e0][side];
-            for _ in 0..100000 {
-                if m.vert_edges[v].len() != 4 {
-                    break;
-                }
-                let pe = &m.edge_polys[e];
-                let next = m.vert_edges[v].iter().copied().find(|&n| n != e && !m.edge_polys[n].iter().any(|p| pe.contains(p)));
-                match next {
-                    Some(n) if !out.contains(&n) => {
-                        out.push(n);
-                        v = self.other_vert(n, v);
-                        e = n;
-                    }
-                    _ => break,
-                }
-            }
-        }
-        out
-    }
-
-    /// Shortest run of real edges joining edge a to edge b (both included).
-    fn edge_path(&self, a: usize, b: usize) -> Vec<usize> {
-        let m = &self.mesh;
-        let n = m.pos.len();
-        let mut d = vec![f64::INFINITY; n];
-        let mut prev: Vec<Option<(usize, usize)>> = vec![None; n];
-        let mut h = BinaryHeap::new();
-        for &v in &m.edges[a] {
-            d[v] = 0.0;
-            h.push(HeapItem(0.0, v));
-        }
-        let targets = m.edges[b];
-        let mut reached = None;
-        while let Some(HeapItem(dv, v)) = h.pop() {
-            if dv > d[v] {
-                continue;
-            }
-            if targets.contains(&v) {
-                reached = Some(v);
-                break;
-            }
-            for &e in &m.vert_edges[v] {
-                let w = self.other_vert(e, v);
-                let nd = dv + m.edge_len(e);
-                if nd < d[w] {
-                    d[w] = nd;
-                    prev[w] = Some((v, e));
-                    h.push(HeapItem(nd, w));
-                }
-            }
-        }
-        let mut out = vec![a, b];
-        if let Some(mut v) = reached {
-            while let Some((p, e)) = prev[v] {
-                out.push(e);
-                v = p;
-            }
-        }
-        out
-    }
-
-    fn select_all_toggle(&mut self, area: Area) {
-        if area == Area::Pattern || (area == Area::View3D && self.sel_mode == SelMode::Piece) {
-            let all = self.isl_sel.iter().all(|&s| s);
-            self.isl_sel.iter_mut().for_each(|s| *s = !all);
-        } else {
-            for e in 0..self.sel.len() {
-                self.sel[e] = self.mesh.edge_real[e];
-            }
-        }
-    }
-
-    fn deselect(&mut self, area: Area) {
-        if area == Area::Pattern || (area == Area::View3D && self.sel_mode == SelMode::Piece) {
-            self.isl_sel.iter_mut().for_each(|s| *s = false);
-        } else {
-            self.sel.iter_mut().for_each(|s| *s = false);
-            self.active_edge = None;
-        }
+    fn deselect(&mut self) {
+        self.isl_sel.iter_mut().for_each(|s| *s = false);
+        self.sel_curve = None;
+        self.sel_point = None;
+        self.sel_opening = None;
     }
 
     // ------------------------------------------------------------ files
 
     fn open_any(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Projects and models", &["fpat", "pfold", "obj", "fbx", "stl"])
+            .add_filter("Projects and models", &["fpat", "pfold", "obj", "fbx", "stl", "json"])
             .add_filter("Ferret Pattern project", &["fpat", "pfold"])
             .add_filter("Models (OBJ, FBX, STL)", &["obj", "fbx", "stl"])
+            .add_filter("Ferret Capture pieces", &["json"])
             .pick_file()
         else {
             return;
@@ -1354,7 +1716,183 @@ impl App {
         self.open_path(&path);
     }
 
+    /// Open a file. A project or a model takes the place of the work on screen, so that is saved
+    /// first if the person wants to; pieces from photos are added to it.
     fn open_path(&mut self, path: &std::path::Path) {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+            self.open_now(path);
+        } else {
+            self.leave_for(After::Open(path.to_path_buf()));
+        }
+    }
+
+    // ------------------------------------------------------------ unsaved work
+
+    fn project_text(&self) -> String {
+        let mut text = io::save_project(
+            &self.mesh,
+            &self.seams,
+            if self.has_pattern() { Some(&self.islands) } else { None },
+            self.model_unit,
+            self.unit,
+            &self.fabric,
+            &self.flat,
+            &self.fabrics,
+        );
+        text.push_str(&crate::drawn::save_text(&self.cs));
+        text
+    }
+
+    fn work_mark(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.project_text().hash(&mut h);
+        h.finish()
+    }
+
+    /// The work as it is now is saved (or there is nothing worth saving yet).
+    fn mark_saved(&mut self) {
+        self.saved = self.work_mark();
+    }
+
+    /// Whether there is work that is not in a file.
+    fn unsaved(&self) -> bool {
+        self.saved != self.work_mark()
+    }
+
+    /// Leave the work on screen for something else: asks first when it is not saved.
+    fn leave_for(&mut self, next: After) {
+        if self.unsaved() {
+            self.popup = None;
+            self.ask = Some(next);
+        } else {
+            self.go_on(next);
+        }
+    }
+
+    fn go_on(&mut self, next: After) {
+        match next {
+            After::New => self.new_project(),
+            After::Open(p) => self.open_now(&p),
+            After::Sample(s) => {
+                let (m, seams) = mesh::sample(s);
+                self.set_mesh(Arc::new(m), seams);
+            }
+            After::Quit => self.quit_ok = true,
+        }
+    }
+
+    /// An empty project: no model, no pieces, one plain fabric. Printer settings stay.
+    fn new_project(&mut self) {
+        self.islands.clear();
+        self.fabrics = vec![Fabric::new("Main fabric", PALETTE[11], 1.0)];
+        self.fab_open = None;
+        self.canvases.clear();
+        self.bg_subd = None;
+        self.modal = None;
+        self.popup = None;
+        self.set_mesh(Arc::new(Mesh::build("No model", Vec::new(), Vec::new())), Vec::new());
+        self.set_tool(Tool::Select);
+        self.message = "New project · File ▸ Open a model, or Capture ▸ From photos".into();
+        self.mark_saved();
+    }
+
+    /// "Save your work first?"
+    fn ask_window(&mut self, ctx: &egui::Context) {
+        let Some(next) = self.ask.clone() else { return };
+        let what = match &self.project_path {
+            Some(p) => p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            None => self.title(),
+        };
+        let before = match &next {
+            After::New => "starting a new project",
+            After::Open(_) | After::Sample(_) => "opening something else",
+            After::Quit => "closing",
+        };
+        let (mut save, mut drop, mut cancel) = (false, false, false);
+        egui::Modal::new(egui::Id::unique("ask_save")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(egui::RichText::new(format!("Save {what} before {before}?")).size(15.0).strong());
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("It has changes that are not saved. Without saving they are lost.").color(Color32::from_gray(180)));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                save = ui.add(egui::Button::new("Save").fill(C_BLUE).min_size(Vec2::new(90.0, 26.0))).clicked();
+                drop = ui.add(egui::Button::new("Don't save").min_size(Vec2::new(90.0, 26.0))).clicked();
+                cancel = ui.add(egui::Button::new("Cancel").min_size(Vec2::new(90.0, 26.0))).clicked();
+            });
+        });
+        ctx.input(|i| {
+            save |= i.key_pressed(Key::Enter);
+            cancel |= i.key_pressed(Key::Escape);
+        });
+        if save {
+            self.save_project(false);
+            // the file window was closed without a name: nothing was saved, so stay
+            if !self.unsaved() {
+                self.ask = None;
+                self.go_on(next);
+            }
+        } else if drop {
+            self.ask = None;
+            self.go_on(next);
+        } else if cancel {
+            self.ask = None;
+        }
+    }
+
+    /// Closing the window: Ferret Capture goes first (it may still send pieces), then unsaved
+    /// work here is asked about, then the window closes.
+    fn poll_quit(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_ok {
+            if self.capture_open() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.quitting.is_none() {
+                    self.quitting = Some(std::time::Instant::now());
+                    self.ask_capture_to_close();
+                }
+            } else if self.unsaved() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.ask = Some(After::Quit);
+            } else {
+                self.quit_ok = true;
+            }
+        }
+        if let Some(since) = self.quitting {
+            if self.capture_stays() {
+                self.quitting = None;
+                self.message = "Still open: you went on working in Ferret Capture".into();
+            } else if !self.capture_open() {
+                self.quitting = None;
+                self.leave_for(After::Quit);
+            } else if since.elapsed().as_millis() > 1500 {
+                // still there after a moment: it is asking about unsaved photo work
+                let mut stay = false;
+                egui::Modal::new(egui::Id::unique("wait_capture")).show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    ui.label(egui::RichText::new("Closing Ferret Capture first").size(15.0).strong());
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("It has photo work that is not saved or sent. Answer in its window, then Ferret Pattern closes too.").color(Color32::from_gray(180)));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new("Show Ferret Capture").fill(C_BLUE).min_size(Vec2::new(90.0, 26.0))).clicked() {
+                            self.open_capture();
+                        }
+                        stay = ui.add(egui::Button::new("Cancel").min_size(Vec2::new(90.0, 26.0))).clicked();
+                    });
+                });
+                if stay {
+                    self.quitting = None;
+                    self.never_mind_capture();
+                }
+            }
+        }
+        if self.quit_ok {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn open_now(&mut self, path: &std::path::Path) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let bytes = match std::fs::read(path) {
@@ -1367,30 +1905,25 @@ impl App {
         if ext == "fpat" || ext == "pfold" {
             match io::load_project(&String::from_utf8_lossy(&bytes)) {
                 Ok(p) => {
-                    self.mesh = p.mesh;
+                    self.reset_model(Arc::new(p.mesh));
                     self.model_unit = p.model_unit;
                     self.unit = p.unit;
                     self.fabric = p.fabric;
                     self.fabrics = p.fabrics;
                     self.flat = p.flat;
-                    self.undo.clear();
-                    self.redo.clear();
-                    let seams: Vec<usize> = (0..p.seams.len()).filter(|&e| p.seams[e]).collect();
-                    // set up the mesh without unwrapping, then restore the saved pieces
-                    let ne = self.mesh.edges.len();
-                    self.seams = vec![false; ne];
-                    for e in seams {
-                        self.seams[e] = true;
+                    self.seams = p.seams;
+                    self.seams.resize(self.mesh.edges.len(), false);
+                    let (cs, again) = crate::drawn::load_text(&String::from_utf8_lossy(&bytes), &self.mesh, &self.seams, &self.mesh.name);
+                    self.cs = cs;
+                    if let Some(b) = self.cs.base.clone() {
+                        self.set_base(b);
                     }
-                    self.sel = vec![false; ne];
-                    self.active_edge = None;
-                    self.sym_map = if self.sym_on { mesh::mirror_map(&self.mesh, self.sym_axis) } else { Vec::new() };
                     let (lo, hi) = self.mesh.bounds();
                     self.cam.frame(lo, hi);
                     match p.islands {
                         Some(isl) => {
+                            self.unfolded = isl.iter().any(|i| i.scan.is_none());
                             self.islands = isl;
-                            self.unfolded = true;
                         }
                         None => {
                             self.islands.clear();
@@ -1398,13 +1931,23 @@ impl App {
                         }
                     }
                     self.isl_sel = vec![false; self.islands.len()];
+                    self.curves_restored();
                     self.after_islands_changed();
+                    if again || (!self.unfolded && self.live_unwrap) {
+                        // an older file: its seams along mesh edges are curves now
+                        self.recut(None);
+                    }
                     self.frame_uv_pending = true;
                     self.project_path = Some(path.to_path_buf());
                     self.message = format!("Opened project {}", path.display());
+                    self.mark_saved();
                 }
                 Err(e) => self.message = format!("Could not open project: {e}"),
             }
+            return;
+        }
+        if ext == "json" {
+            self.open_scan(path, &String::from_utf8_lossy(&bytes));
             return;
         }
         let res = match ext.as_str() {
@@ -1414,17 +1957,9 @@ impl App {
         };
         match res {
             Ok(m) => {
-                self.set_mesh(m, Vec::new());
-                let (lo, hi) = self.mesh.bounds();
-                self.message = format!(
-                    "Loaded {} · {} faces · {} × {} × {} · {}",
-                    name,
-                    self.mesh.polys.len(),
-                    self.fmt_len(hi[0] - lo[0]),
-                    self.fmt_len(hi[1] - lo[1]),
-                    self.fmt_len(hi[2] - lo[2]),
-                    self.message
-                );
+                // the real size is confirmed first (Calibrate size window), then the model comes in
+                self.calib = Some(calibrate::Calib::new(m, name.clone(), self.model_unit));
+                self.message = format!("{name}: check its real size, then Import");
             }
             Err(e) => self.message = format!("Could not read {name}: {e}"),
         }
@@ -1436,7 +1971,7 @@ impl App {
             _ => {
                 let Some(p) = rfd::FileDialog::new()
                     .add_filter("Ferret Pattern project", &["fpat", "pfold"])
-                    .set_file_name(format!("{}.fpat", self.mesh.name.replace(' ', "_")))
+                    .set_file_name(format!("{}.fpat", self.title().replace(' ', "_")))
                     .save_file()
                 else {
                     return;
@@ -1444,18 +1979,9 @@ impl App {
                 p
             }
         };
-        let text = io::save_project(
-            &self.mesh,
-            &self.seams,
-            if self.unfolded { Some(&self.islands) } else { None },
-            self.model_unit,
-            self.unit,
-            &self.fabric,
-            &self.flat,
-            &self.fabrics,
-        );
-        match std::fs::write(&path, text) {
+        match std::fs::write(&path, self.project_text()) {
             Ok(_) => {
+                self.mark_saved();
                 self.message = format!("Saved project {}", path.display());
                 self.project_path = Some(path);
             }
@@ -1465,17 +1991,17 @@ impl App {
 
     /// One true-size SVG page per printer sheet, for every fabric printed on paper.
     fn export_sheets(&mut self) {
-        if !self.unfolded {
+        if !self.has_pattern() {
             self.message = "Nothing to export yet: unwrap first (U)".into();
             return;
         }
         let Some(dir) = rfd::FileDialog::new().set_title("Folder for the printer sheets").pick_folder() else { return };
-        let base = self.mesh.name.replace(' ', "_");
+        let base = self.title().replace(' ', "_");
         let mut written = 0;
         let copies = pattern::copies(&self.islands, &self.fabrics);
         for (k, fb) in self.fabrics.iter().enumerate() {
             let pages = if let Some(cv) = self.canvases.get(k).filter(|c| c.tile.is_some()) {
-                pattern::export_sheets(&self.islands, &self.marks, &self.fabric, self.unit, &self.mesh.name, fb, cv, k)
+                pattern::export_sheets(&self.islands, &self.marks, &self.fabric, self.unit, &self.title(), fb, cv, k, &self.markings)
             } else if let Some(Some(cv)) = self.previews.get(k) {
                 // the paper copy of a roll fabric, with its seam letters moved along
                 let list: Vec<Island> = copies.iter().filter(|(_, c)| c.fabric == k).map(|(_, c)| c.clone()).collect();
@@ -1485,7 +2011,7 @@ impl App {
                     m.island = pos;
                     Some(m)
                 }).collect();
-                pattern::export_sheets(&list, &marks, &self.fabric, self.unit, &self.mesh.name, fb, cv, k)
+                pattern::export_sheets(&list, &marks, &self.fabric, self.unit, &self.title(), fb, cv, k, &self.copy_markings(&copies))
             } else {
                 continue;
             };
@@ -1504,8 +2030,86 @@ impl App {
         self.message = format!("Saved {written} printer sheets in {} · print each at 100% (actual size)", dir.display());
     }
 
+    /// Pieces and seam letters of each printed fabric: the fabric itself on paper, or the
+    /// paper copy of a roll fabric. (fabric index, pieces, letters, canvas)
+    fn print_jobs(&self) -> Vec<(usize, Vec<Island>, Vec<Mark>, pattern::Canvas, Vec<(usize, V2, V2)>)> {
+        let copies = pattern::copies(&self.islands, &self.fabrics);
+        let mut out = Vec::new();
+        for k in 0..self.fabrics.len() {
+            if let Some(cv) = self.canvases.get(k).filter(|c| c.tile.is_some()) {
+                out.push((k, self.islands.clone(), self.marks.clone(), cv.clone(), self.markings.iter().filter(|m| self.islands.get(m.0).map(|i| i.fabric == k).unwrap_or(false)).cloned().collect()));
+            } else if let Some(Some(cv)) = self.previews.get(k) {
+                let list: Vec<Island> = copies.iter().filter(|(_, c)| c.fabric == k).map(|(_, c)| c.clone()).collect();
+                let marks: Vec<Mark> = self
+                    .copy_marks(&copies)
+                    .into_iter()
+                    .filter_map(|mut m| {
+                        m.island = copies.iter().filter(|(_, c)| c.fabric == k).position(|(i, _)| *i == m.island)?;
+                        Some(m)
+                    })
+                    .collect();
+                let lines = self.copy_markings(&copies).into_iter().filter(|m| self.islands.get(m.0).map(|i| i.fabric == k).unwrap_or(false)).collect();
+                out.push((k, list, marks, cv.clone(), lines));
+            }
+        }
+        out
+    }
+
+    /// Every printer sheet of every printed fabric in one PDF, at true size, with the printer
+    /// safe zone and calibration applied.
+    fn export_pdf(&mut self, path: Option<std::path::PathBuf>) {
+        if !self.has_pattern() {
+            self.message = "Nothing to export yet: unwrap first (U)".into();
+            return;
+        }
+        let path = match path {
+            Some(p) => p,
+            None => {
+                let Some(p) = rfd::FileDialog::new()
+                    .add_filter("PDF", &["pdf"])
+                    .set_file_name(format!("{}_sheets.pdf", self.title().replace(' ', "_")))
+                    .save_file()
+                else {
+                    return;
+                };
+                p
+            }
+        };
+        let jobs = self.print_jobs();
+        let views: Vec<pattern::SheetJob> = jobs
+            .iter()
+            .map(|(k, isl, mk, cv, ln)| pattern::SheetJob { islands: isl, marks: mk, fabric: &self.fabrics[*k], cv, k: *k, lines: ln })
+            .collect();
+        let total: usize = views.iter().map(|j| pattern::sheet_count(j, &self.fabric)).sum();
+        let mut doc = crate::pdf::Pdf::new(&self.title());
+        for j in &views {
+            for pg in pattern::pdf_sheet_pages(j, &self.fabric, &self.title(), doc.page_count(), total) {
+                doc.add(pg);
+            }
+        }
+        if doc.page_count() == 0 {
+            self.message = "No paper sheets to export: set a fabric to Paper, or turn on Export to paper".into();
+            return;
+        }
+        match std::fs::write(&path, doc.to_bytes()) {
+            Ok(_) => self.message = format!("Saved {} sheets in {} · print at 100% (actual size)", doc.page_count(), path.display()),
+            Err(e) => self.message = format!("Could not save: {e}"),
+        }
+    }
+
+    /// Printer test page: bars to measure and edge rulers to find the safe zone.
+    fn export_calibration(&mut self, paper: (f64, f64)) {
+        let Some(path) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name("printer_test_page.pdf").save_file() else { return };
+        let mut doc = crate::pdf::Pdf::new("Printer test page");
+        doc.add(pattern::calibration_page(paper, &self.fabric.printer));
+        match std::fs::write(&path, doc.to_bytes()) {
+            Ok(_) => self.message = format!("Saved the printer test page in {} · print it at 100%", path.display()),
+            Err(e) => self.message = format!("Could not save: {e}"),
+        }
+    }
+
     fn export(&mut self, kind: &str) {
-        if !self.unfolded {
+        if !self.has_pattern() {
             self.message = "Nothing to export yet: unwrap first (U)".into();
             return;
         }
@@ -1516,14 +2120,14 @@ impl App {
         };
         let Some(path) = rfd::FileDialog::new()
             .add_filter(label, &[ext])
-            .set_file_name(format!("{}_pattern.{}", self.mesh.name.replace(' ', "_"), ext))
+            .set_file_name(format!("{}_pattern.{}", self.title().replace(' ', "_"), ext))
             .save_file()
         else {
             return;
         };
         let text = match kind {
-            "svg" => pattern::export_svg(&self.islands, &self.marks, &self.fabric, self.unit, &self.mesh.name, &self.fabrics, &self.canvases),
-            "dxf" => pattern::export_dxf(&self.islands, &self.fabric, self.unit),
+            "svg" => pattern::export_svg(&self.islands, &self.marks, &self.fabric, self.unit, &self.title(), &self.fabrics, &self.canvases, &self.markings),
+            "dxf" => pattern::export_dxf(&self.islands, &self.fabric, self.unit, &self.markings),
             _ => pattern::export_obj(&self.mesh, &self.islands, &self.canvases),
         };
         match std::fs::write(&path, text) {
@@ -1535,7 +2139,7 @@ impl App {
     // ------------------------------------------------------------ keyboard
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.rename.is_some() || self.color_pick.is_some() || self.dir_pick.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.rename.is_some() || self.color_pick.is_some() || self.dir_pick.is_some() || self.calib.is_some() || self.ask.is_some() || self.quitting.is_some() {
             return;
         }
         let (mods, pressed): (egui::Modifiers, Vec<Key>) = ctx.input(|i| {
@@ -1554,24 +2158,33 @@ impl App {
             if self.modal.is_some() {
                 continue;
             }
+            if self.curve_key(k, mods) {
+                continue;
+            }
             match k {
-                Key::Escape => self.popup = None,
+                Key::Escape => {
+                    self.popup = None;
+                    self.probe_set = None;
+                }
                 Key::Z if mods.command && mods.shift => self.do_redo(),
                 Key::Z if mods.command => self.do_undo(),
                 Key::Y if mods.command => self.do_redo(),
                 Key::O if mods.command => self.open_any(),
+                Key::N if mods.command && !mods.shift && !mods.alt => self.leave_for(After::New),
                 Key::S if mods.command => self.save_project(mods.shift),
                 Key::F2 => self.start_rename(),
                 Key::F3 => self.start_color_pick(),
                 Key::F4 => self.start_dir_pick(),
                 Key::N if !mods.any() => self.show_sidebar = !self.show_sidebar,
+                Key::V if !mods.any() => self.set_tool(Tool::Select),
+                Key::K if !mods.any() => self.set_tool(Tool::Seam),
+                Key::P if !mods.any() => self.set_tool(Tool::Point),
                 Key::T if !mods.any() => self.show_tools = !self.show_tools,
                 Key::Space if mods.command => {
                     self.maximized = if self.maximized.is_some() || area == Area::Other { None } else { Some(area) };
                 }
-                Key::A if mods.alt => self.deselect(area),
-                Key::A if !mods.any() => self.select_all_toggle(area),
-                Key::E if mods.command => self.popup = ctx.pointer_hover_pos().map(|p| (PopupKind::Seam, p)),
+                Key::A if mods.alt => self.deselect(),
+                Key::A if !mods.any() => self.select_all_toggle(),
                 Key::U if !mods.any() => self.popup = ctx.pointer_hover_pos().map(|p| (PopupKind::Unwrap, p)),
                 Key::P if mods.command => self.pack_all(),
                 _ => {}
@@ -1592,7 +2205,6 @@ impl App {
                         self.cam.frame(lo, hi);
                     }
                     Key::Period => self.frame_selected_3d(),
-                    Key::Tab => self.sel_mode = if self.sel_mode == SelMode::Edge { SelMode::Piece } else { SelMode::Edge },
                     _ => {}
                 }
             }
@@ -1603,6 +2215,7 @@ impl App {
                     Key::G if !mods.any() => self.start_grab(ctx),
                     Key::R if !mods.any() => self.start_rotate(ctx),
                     Key::M if mods.command => self.mirror_selected(),
+                    Key::Delete | Key::Backspace if !mods.any() => self.remove_scans(),
                     _ => {}
                 }
             }
@@ -1619,12 +2232,10 @@ impl App {
                 hi[k] = hi[k].max(p[k]);
             }
         };
-        for e in 0..self.sel.len() {
-            if self.sel[e] {
-                for &v in &self.mesh.edges[e] {
-                    grow(self.mesh.pos[v]);
-                    any = true;
-                }
+        if let Some(p) = self.sel_curve.and_then(|c| self.cs.curves.get(c)).and_then(|c| self.path(c)) {
+            for q in self.surf.path_pos(&p.path) {
+                grow(q);
+                any = true;
             }
         }
         for (i, isl) in self.islands.iter().enumerate() {
@@ -1639,17 +2250,6 @@ impl App {
             (lo, hi) = self.mesh.bounds();
         }
         self.cam.frame(lo, hi);
-    }
-
-    /// Picking Pieces brings back the Select tool; picking the Seam tool switches to edges.
-    fn sync_tool_mode(&mut self) {
-        let (pt, pm) = self.prev_mode;
-        if self.tool != pt && self.tool == Tool::SeamBrush {
-            self.sel_mode = SelMode::Edge;
-        } else if self.sel_mode != pm && self.sel_mode == SelMode::Piece {
-            self.tool = Tool::Select;
-        }
-        self.prev_mode = (self.tool, self.sel_mode);
     }
 
     fn selected_pieces(&self) -> Vec<usize> {
@@ -1717,6 +2317,7 @@ impl App {
         if isl.dir.is_some() {
             isl.dir = Some(isl.angle.to_degrees().rem_euclid(360.0));
         }
+        // the outline runs the other way around: nothing else changes on the model
         let (lo, hi) = isl.bbox_world();
         isl.offset[0] += c0[0] - (lo[0] + hi[0]) * 0.5;
         isl.offset[1] += c0[1] - (lo[1] + hi[1]) * 0.5;
@@ -1788,10 +2389,13 @@ pub fn setup_style(ctx: &egui::Context) {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.play_step(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_keys(&ctx);
-        self.sync_tool_mode();
         // dropped files open directly
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if let Some(p) = dropped.first() {
@@ -1816,7 +2420,7 @@ impl eframe::App for App {
         if self.show_tools {
             egui::Panel::left("tools")
                 .resizable(false)
-                .exact_size(46.0)
+                .exact_size(50.0)
                 .frame(egui::Frame::new().fill(C_BG).inner_margin(egui::Margin::same(4)))
                 .show(ui, |ui| self.tool_shelf(ui));
         }
@@ -1828,6 +2432,13 @@ impl eframe::App for App {
         self.rename_window(&ctx);
         self.color_window(&ctx);
         self.dir_window(&ctx);
+        self.print_preview_window(&ctx);
+        self.poll_bg_subd(&ctx);
+        self.poll_pack(&ctx);
+        self.poll_capture(&ctx);
+        self.poll_quit(&ctx);
+        self.ask_window(&ctx);
+        self.calibrate_window(&ctx);
         self.screenshot_step(&ctx);
     }
 }
@@ -1847,6 +2458,10 @@ impl App {
             ui.label(egui::RichText::new("Ferret Pattern").color(C_ACCENT).strong());
             ui.add_space(6.0);
             ui.menu_button("File", |ui| {
+                if ui.button("New project    Ctrl N").clicked() {
+                    ui.close();
+                    self.leave_for(After::New);
+                }
                 if ui.button("Open project or model…    Ctrl O").clicked() {
                     ui.close();
                     self.open_any();
@@ -1855,8 +2470,7 @@ impl App {
                     for s in Sample::ALL {
                         if ui.button(s.label()).clicked() {
                             ui.close();
-                            let (m, seams) = mesh::sample(s);
-                            self.set_mesh(m, seams);
+                            self.leave_for(After::Sample(s));
                         }
                     }
                 });
@@ -1886,6 +2500,19 @@ impl App {
                 if ui.add_enabled(any_paper, egui::Button::new("Export printer sheets (one SVG per sheet)…")).on_disabled_hover_text("Set a fabric to Paper, or turn on Export to paper").clicked() {
                     ui.close();
                     self.export_sheets();
+                }
+                if ui.add_enabled(any_paper, egui::Button::new("Export printer sheets (one PDF)…")).on_disabled_hover_text("Set a fabric to Paper, or turn on Export to paper").clicked() {
+                    ui.close();
+                    self.export_pdf(None);
+                }
+                if ui.add_enabled(any_paper, egui::Button::new("Print preview…")).clicked() {
+                    ui.close();
+                    self.show_print = true;
+                }
+                if ui.button("Printer test page (PDF)…").clicked() {
+                    ui.close();
+                    let paper = self.fabrics.iter().find(|f| f.is_paper() || f.has_preview()).map(|f| f.sheet()).unwrap_or((21.0, 29.7));
+                    self.export_calibration(paper);
                 }
                 ui.separator();
                 if ui.button("Quit").clicked() {
@@ -1935,6 +2562,8 @@ impl App {
                 ui.separator();
                 ui.checkbox(&mut self.show_grain3d, "Grain arrows in 3D");
                 ui.checkbox(&mut self.show_letters3d, "Seam letters in 3D");
+                ui.checkbox(&mut self.show_seams, "Normal seams in 3D (off: only markings)");
+                ui.checkbox(&mut self.show_nav_gizmo, "Navigation gizmos (rotate, pan, zoom)");
                 ui.checkbox(&mut self.show_tools, "Tool shelf    T");
                 ui.checkbox(&mut self.show_sidebar, "Sidebar    N");
                 if ui.button("Maximize 3D view / restore    Ctrl Space").clicked() {
@@ -1947,49 +2576,38 @@ impl App {
                 }
             });
             ui.menu_button("Select", |ui| {
-                if ui.button("Edges mode    Tab").clicked() {
-                    ui.close();
-                    self.sel_mode = SelMode::Edge;
-                }
-                if ui.button("Pieces mode    Tab").clicked() {
-                    ui.close();
-                    self.sel_mode = SelMode::Piece;
-                }
-                ui.separator();
                 if ui.button("All    A").clicked() {
                     ui.close();
-                    self.select_all_toggle(Area::View3D);
+                    self.select_all_toggle();
                 }
                 if ui.button("None    Alt A").clicked() {
                     ui.close();
-                    self.deselect(Area::View3D);
-                }
-                if ui.button("Seam edges").clicked() {
-                    ui.close();
-                    self.sel = self.seams.clone();
+                    self.deselect();
                 }
             });
             ui.menu_button("Seams", |ui| {
-                if ui.button("Mark seam    Ctrl E").clicked() {
-                    ui.close();
-                    self.mark_selected(true);
-                }
-                if ui.button("Clear seam").clicked() {
-                    ui.close();
-                    self.mark_selected(false);
-                }
-                if ui.button("Auto seams by angle").clicked() {
-                    ui.close();
-                    self.auto_seams();
+                for (label, m) in [("Draw    K", DrawMode::Draw), ("Line (straight)", DrawMode::Straight), ("Ring (all the way around)", DrawMode::Around)] {
+                    if ui.button(label).clicked() {
+                        ui.close();
+                        self.draw_mode = m;
+                        self.set_tool(Tool::Seam);
+                    }
                 }
                 ui.separator();
-                ui.checkbox(&mut self.sym_on, "Mirror cuts (symmetry)");
-                if ui.button("Copy seams to the mirrored side").clicked() {
+                if ui.button("Suggest seams along sharp edges").clicked() {
+                    ui.close();
+                    self.suggest_seams();
+                }
+                let mut on = self.sym_on;
+                if ui.checkbox(&mut on, "Mirror (both sides together)").changed() {
+                    self.set_mirror(on);
+                }
+                if ui.button("Copy seams to the other side").clicked() {
                     ui.close();
                     self.mirror_all_seams();
                 }
                 ui.separator();
-                if ui.button("Clear all seams").clicked() {
+                if ui.button("Remove all seams").clicked() {
                     ui.close();
                     self.clear_all_seams();
                 }
@@ -2008,7 +2626,15 @@ impl App {
                     self.pack_all();
                 }
                 ui.separator();
-                ui.checkbox(&mut self.live_unwrap, "Live unwrap");
+                ui.checkbox(&mut self.live_unwrap, "Unwrap by itself while I draw");
+                self.openings_ui(ui);
+            });
+            ui.menu_button("Capture", |ui| {
+                if ui.button("From photos…").on_hover_text("Opens Ferret Capture in its own window: photograph paper pieces, check their outlines and marks, and send them to the 2D view").clicked() {
+                    ui.close();
+                    self.open_capture();
+                }
+                ui.label(egui::RichText::new("Photographed pieces come in at their real size,\nwith their arrows and marks, without a 3D model").small().weak());
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("unit_top").selected_text(self.unit.label()).width(56.0).show_ui(ui, |ui| {
@@ -2031,14 +2657,20 @@ impl App {
             let hints = match (self.hover_area, &self.modal) {
                 (_, Some(Modal::Grab { .. })) => "Move pieces · LMB / Enter confirm · RMB / Esc cancel".to_string(),
                 (_, Some(Modal::Rotate { .. })) => "Rotate pieces · Ctrl snaps 15° · LMB / Enter confirm · RMB / Esc cancel".to_string(),
-                (Area::View3D, _) => format!(
-                    "{} · LMB drag empty space orbit · LMB drag on model box select · RMB drag pan · Wheel zoom · Tab edges/pieces · Shift LMB path · Ctrl LMB add/remove · Alt LMB or triple click loop · Ctrl E seam · U unwrap",
-                    match (self.tool, self.sel_mode) {
-                        (Tool::SeamBrush, _) => "Seam tool: LMB paint cut · Ctrl LMB erase · Shift LMB path (along existing seams it clears them)",
-                        (_, SelMode::Edge) => "LMB select edge",
-                        (_, SelMode::Piece) => "LMB select piece · F2 rename · F3 fabric · F4 direction",
+                (Area::View3D, _) => match self.tool {
+                    Tool::Seam if self.drawing.is_some() => {
+                        "LMB add point · Shift LMB corner · Enter / double click finish · Backspace undo point · Esc cancel · LMB drag orbit · Ctrl no snapping".to_string()
                     }
-                ),
+                    Tool::Seam => match self.draw_mode {
+                        DrawMode::Draw => "LMB drag draw freehand · Shift drag straight line · LMB click point by point · LMB drag empty space orbit · RMB drag pan · Wheel zoom · Ctrl no snapping · V select".to_string(),
+                        DrawMode::Straight => "LMB drag or click straight lines · LMB drag empty space orbit · RMB drag pan · Wheel zoom · V select".to_string(),
+                        DrawMode::Around => "LMB drag across the model to cut all the way around · Shift straight · RMB drag pan · Wheel zoom · V select".to_string(),
+                    },
+                    Tool::Grain => "LMB drag on a piece sets its grain · near the center line it snaps to it · Ctrl no snapping · LMB drag empty space orbit · RMB drag pan · Wheel zoom".to_string(),
+                    Tool::Point => "Move over the model or a flat piece: the same place shows in the other view · LMB click leaves the point · Esc removes it · LMB drag orbit · Wheel zoom · V select".to_string(),
+                    Tool::Select => "LMB pick · drag a seam reshape · Shift drag a handle snap · Double click add point · RMB menu · drag empty space orbit · RMB drag pan · Wheel zoom · K draw".to_string(),
+                },
+                (Area::Pattern, _) if self.tool == Tool::Point => "Move over a flat piece: the same place shows on the model · LMB click leaves the point · Esc removes it · drag pan · Wheel zoom · V select".to_string(),
                 (Area::Pattern, _) => {
                     "LMB select / drag piece (or its paper copy) · LMB drag empty space box select · RMB drag pan · G move · R rotate · F2 rename · F3 fabric · F4 direction · Ctrl M mirror · Ctrl P pack · Wheel zoom".to_string()
                 }
@@ -2046,14 +2678,19 @@ impl App {
             };
             ui.label(egui::RichText::new(hints).size(12.0).color(Color32::from_gray(170)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let seams = self.seams.iter().filter(|&&s| s).count();
+                let seams = self.cs.curves.iter().filter(|c| c.role == crate::drawn::CurveRole::Seam).count();
                 ui.label(
                     egui::RichText::new(format!(
-                        "Faces {} · Seam edges {} · Pieces {} · {}",
-                        self.mesh.polys.len(),
+                        "Faces {} · Seams {} · Pieces {} · {}",
+                        self.surf.mesh.polys.len(),
                         seams,
                         self.islands.len(),
-                        if self.unfolded { self.fabric_size_text() } else { "—".into() }
+                        match self.fabrics.len() {
+                            _ if !self.has_pattern() => "—".into(),
+                            // each fabric's size is on its canvas and in the Fabric tab
+                            n if n > 2 => format!("{n} fabrics"),
+                            _ => self.fabric_size_text(),
+                        }
                     ))
                     .size(12.0)
                     .color(Color32::from_gray(200)),
@@ -2061,16 +2698,35 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
+            if let Some(w) = self.cross_warning() {
+                ui.label(egui::RichText::new(format!("⚠ {w}")).size(12.0).color(C_WARN));
+            }
             if let Some(w) = self.layout_warning() {
                 ui.label(egui::RichText::new(format!("⚠ {w}")).size(12.0).color(C_WARN));
                 if ui.small_button("Pack").clicked() {
                     self.pack_all();
                 }
             }
+            self.pack_status(ui);
             if !self.message.is_empty() {
                 ui.label(egui::RichText::new(&self.message).size(12.0).color(Color32::from_rgb(0xe8, 0xc8, 0x90)));
             }
         });
+    }
+
+    /// Pieces that cover themselves when they lie flat: they cannot be cut in one go.
+    fn crossed_pieces(&self) -> Vec<usize> {
+        (0..self.islands.len()).filter(|&i| self.crossed.get(i).is_some_and(|c| !c.is_empty())).collect()
+    }
+
+    fn cross_warning(&self) -> Option<String> {
+        let l = self.crossed_pieces();
+        let first = *l.first()?;
+        Some(format!(
+            "{} crosses over itself{}: draw a relief seam through the red part to cut it apart",
+            self.piece_label(first),
+            if l.len() > 1 { format!(" (and {} more)", l.len() - 1) } else { String::new() }
+        ))
     }
 
     fn layout_warning(&self) -> Option<String> {
@@ -2090,34 +2746,100 @@ impl App {
 
     fn tool_shelf(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
             let b = |ui: &mut egui::Ui, on: bool, icon: &str, tip: &str| -> bool {
                 let btn = egui::Button::new(egui::RichText::new(icon).size(18.0))
-                    .min_size(Vec2::new(36.0, 34.0))
+                    .min_size(Vec2::new(40.0, 32.0))
                     .fill(if on { C_BLUE } else { Color32::from_rgb(0x3a, 0x3a, 0x3a) });
                 ui.add(btn).on_hover_text(tip).clicked()
             };
-            if b(ui, self.tool == Tool::Select, "⬚", "Select: click edges or pieces (Tab switches edges / pieces)") {
-                self.tool = Tool::Select;
-            }
-            if b(ui, self.tool == Tool::SeamBrush, "✂", "Seam tool: click or drag over edges to cut; Ctrl to erase; Alt click cuts a whole loop") {
-                self.tool = Tool::SeamBrush;
-            }
-            if b(ui, self.sym_on, "⇋", "Mirror cuts: every cut is copied to the other side of the model") {
-                self.sym_on = !self.sym_on;
-                if self.sym_on {
-                    self.sym_map = mesh::mirror_map(&self.mesh, self.sym_axis);
+            let head = |ui: &mut egui::Ui, t: &str| {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(t).size(9.0).color(Color32::from_gray(130)));
+            };
+            head(ui, "EDIT");
+            {
+                // Select: a mouse cursor drawn on the button
+                let on = self.tool == Tool::Select;
+                let btn = egui::Button::new("").min_size(Vec2::new(40.0, 32.0)).fill(if on { C_BLUE } else { Color32::from_rgb(0x3a, 0x3a, 0x3a) });
+                let r = ui.add(btn).on_hover_text("Select (V): click pieces and seams; drag a seam or its points to reshape it");
+                let c = r.rect.center() + Vec2::new(-3.0, -1.0);
+                let pts = [(0.0, -9.0), (0.0, 6.0), (3.6, 2.6), (6.4, 8.6), (8.6, 7.6), (5.8, 1.8), (10.4, 1.4)];
+                let poly: Vec<Pos2> = pts.iter().map(|&(x, y)| c + Vec2::new(x - 2.0, y)).collect();
+                ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::closed_line(poly.clone(), Stroke::new(1.2, Color32::from_gray(25)))));
+                ui.painter().add(egui::Shape::convex_polygon(vec![poly[0], poly[1], poly[2], poly[6]], Color32::WHITE, Stroke::NONE));
+                ui.painter().add(egui::Shape::convex_polygon(vec![poly[2], poly[3], poly[4], poly[5]], Color32::WHITE, Stroke::NONE));
+                ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::closed_line(poly, Stroke::new(1.0, Color32::from_gray(25)))));
+                if r.clicked() {
+                    self.set_tool(Tool::Select);
                 }
             }
-            ui.separator();
-            if b(ui, false, "⟳", "Unwrap (U)") {
-                self.unwrap_all(true);
+            if b(ui, self.tool == Tool::Grain, "⇡", "Grain: drag on a piece of the model to set which way its grain (and fur) runs. Near the center line it snaps to it") {
+                self.set_tool(Tool::Grain);
             }
-            if b(ui, false, "◎", "Optimize: bring every piece back to its true lengths") {
-                self.optimize_all();
+            {
+                // Point: a target on the button
+                let on = self.tool == Tool::Point;
+                let btn = egui::Button::new("").min_size(Vec2::new(40.0, 32.0)).fill(if on { C_BLUE } else { Color32::from_rgb(0x3a, 0x3a, 0x3a) });
+                let r = ui.add(btn).on_hover_text("Point (P): move over the model or over a flat piece and see the same place in the other view. Click to leave the point there");
+                let (c, ink) = (r.rect.center(), Stroke::new(1.8, Color32::from_gray(if on { 255 } else { 225 })));
+                ui.painter().circle_stroke(c, 6.0, ink);
+                ui.painter().circle_filled(c, 2.0, ink.color);
+                for d in [Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)] {
+                    ui.painter().line_segment([c + d * 6.0, c + d * 11.0], ink);
+                }
+                if r.clicked() {
+                    self.set_tool(Tool::Point);
+                }
             }
-            if b(ui, false, "▦", "Pack pieces on the fabric (Ctrl P)") {
-                self.pack_all();
+            head(ui, "DRAW");
+            for (mode, label, tip) in [
+                (DrawMode::Draw, "Draw", "Draw (K): drag to draw a cut freehand (hold Shift for a straight line), or click points for a smooth curve. Click the first point to close. Start on the end of a line to continue it"),
+                (DrawMode::Straight, "Line", "Line: drag a straight cut, or click points with straight cuts between them. Click the first point to close"),
+                (DrawMode::Around, "Ring", "Ring: drag a line across an arm, leg or body. It is cut all the way around there"),
+            ] {
+                let on = self.tool == Tool::Seam && self.draw_mode == mode;
+                let btn = egui::Button::new("").min_size(Vec2::new(40.0, 40.0)).fill(if on { C_BLUE } else { Color32::from_rgb(0x3a, 0x3a, 0x3a) });
+                let r = ui.add(btn).on_hover_text(tip);
+                let c = r.rect.center() + Vec2::new(0.0, -6.0);
+                let p = ui.painter();
+                let ink = Stroke::new(2.0, Color32::from_gray(if on { 255 } else { 225 }));
+                let at = |x: f32, y: f32| c + Vec2::new(x, y);
+                match mode {
+                    DrawMode::Draw => {
+                        let pts = (0..=16).map(|i| i as f32 / 16.0).map(|t| at(-11.0 + 22.0 * t, -6.0 * (t * std::f32::consts::TAU).sin())).collect();
+                        p.add(egui::Shape::line(pts, ink));
+                    }
+                    DrawMode::Straight => {
+                        let pts = vec![at(-11.0, 6.0), at(-2.0, -6.0), at(11.0, 4.0)];
+                        p.add(egui::Shape::line(pts.clone(), ink));
+                        for q in pts {
+                            p.circle_filled(q, 2.6, ink.color);
+                        }
+                    }
+                    DrawMode::Around => {
+                        let e = |a: f32| at(11.0 * a.cos(), 5.0 * a.sin());
+                        let arc = |a: f32, b: f32| (0..=14).map(|i| e(a + (b - a) * i as f32 / 14.0)).collect::<Vec<_>>();
+                        // an arm with the cut running around it
+                        let side = Stroke::new(1.2, Color32::from_gray(150));
+                        p.line_segment([at(-11.0, -9.0), at(-11.0, 9.0)], side);
+                        p.line_segment([at(11.0, -9.0), at(11.0, 9.0)], side);
+                        p.extend(egui::Shape::dashed_line(&arc(std::f32::consts::PI, std::f32::consts::TAU), Stroke::new(1.2, side.color), 2.5, 2.5));
+                        p.add(egui::Shape::line(arc(0.0, std::f32::consts::PI), ink));
+                    }
+                }
+                p.text(r.rect.center_bottom() - Vec2::new(0.0, 3.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(10.0), Color32::from_gray(if on { 255 } else { 200 }));
+                if r.clicked() {
+                    self.draw_mode = mode;
+                    self.drawing = None;
+                    self.set_tool(Tool::Seam);
+                }
             }
+            head(ui, "FABRIC");
+            // what is left above the mirror button and the + row
+            let room = ui.available_height() - 46.0 - 26.0;
+            self.fabric_shelf(ui, room);
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| self.mirror_button(ui));
         });
     }
 
@@ -2169,32 +2891,30 @@ impl App {
 
         Self::section(ui, "Seams");
         ui.horizontal(|ui| {
-            if ui.button("Mark").on_hover_text("Ctrl E").clicked() {
-                self.mark_selected(true);
+            for (label, m) in [("✂ Draw", DrawMode::Draw), ("Line", DrawMode::Straight), ("Ring", DrawMode::Around)] {
+                if ui.button(label).clicked() {
+                    self.draw_mode = m;
+                    self.set_tool(Tool::Seam);
+                }
             }
-            if ui.button("Clear").clicked() {
-                self.mark_selected(false);
-            }
-            if ui.button("Clear all").clicked() {
+            if ui.button("Remove all").clicked() {
                 self.clear_all_seams();
             }
         });
         ui.horizontal(|ui| {
-            if ui.button("Auto seams").on_hover_text("Cut every edge sharper than the angle").clicked() {
-                self.auto_seams();
+            if ui.button("Suggest seams").on_hover_text("Seams along every edge of the model sharper than the angle; reshape or delete them afterwards").clicked() {
+                self.suggest_seams();
             }
             ui.add(egui::Slider::new(&mut self.auto_angle, 10.0..=150.0).suffix("°"));
         });
         Self::section(ui, "Mirror");
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut self.sym_on, "Mirror cuts across").changed() && self.sym_on {
-                self.sym_map = mesh::mirror_map(&self.mesh, self.sym_axis);
+            let mut on = self.sym_on;
+            if ui.checkbox(&mut on, "Change both sides").on_hover_text("Lines, fabrics and grain change on both sides together. The same switch is at the bottom of the tool shelf").changed() {
+                self.set_mirror(on);
             }
             for (i, l) in ["X", "Y", "Z"].iter().enumerate() {
-                if ui.selectable_label(self.sym_axis == i, *l).clicked() {
-                    self.sym_axis = i;
-                    self.sym_map = mesh::mirror_map(&self.mesh, i);
-                }
+                ui.selectable_value(&mut self.sym_axis, i, *l);
             }
         });
         if ui.button("Copy existing seams to the other side").clicked() {
@@ -2202,7 +2922,8 @@ impl App {
         }
 
         Self::section(ui, "Unwrap");
-        ui.checkbox(&mut self.live_unwrap, "Live unwrap (update when seams change)");
+        ui.checkbox(&mut self.live_unwrap, "Unwrap by itself while I draw");
+        self.openings_ui(ui);
         egui::Grid::new("unwrap_grid").num_columns(2).show(ui, |ui| {
             ui.label("Optimize passes");
             ui.add(egui::Slider::new(&mut self.flat.iterations, 0..=200));
@@ -2222,6 +2943,9 @@ impl App {
             if ui.button("◎ Optimize").clicked() {
                 self.optimize_all();
             }
+            if ui.button("▦ Pack").on_hover_text("Lay the pieces out on their fabrics again (Ctrl P)").clicked() {
+                self.pack_all();
+            }
         });
         ui.add_space(4.0);
         ui.label(
@@ -2229,12 +2953,18 @@ impl App {
                 .small()
                 .weak(),
         );
-        if self.unfolded {
+        if self.has_pattern() {
             Self::section(ui, "Result");
             ui.label(format!("{} pieces · largest length change {:.1}%", self.islands.len(), self.worst_stretch() * 100.0));
-            if self.dirty {
-                ui.colored_label(C_SEL, "Seams changed since the last unwrap");
-            }
+        }
+    }
+
+    /// Off unless asked for: the app never cuts the model by itself.
+    fn openings_ui(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.cs.open_anyway;
+        let r = ui.add_enabled(!self.mesh.polys.is_empty(), egui::Checkbox::new(&mut on, "Add opening seams where a piece can't lie flat"));
+        if r.on_hover_text("Cuts sleeves and closed shapes open with straight seams (dashed). Off: only the lines you draw cut the model").changed() {
+            self.set_openings(on);
         }
     }
 
@@ -2270,7 +3000,7 @@ impl App {
     }
 
     fn repack_all(&mut self) {
-        if self.unfolded {
+        if self.has_pattern() {
             self.sync_fabrics();
             self.canvases = pattern::pack(&mut self.islands, &self.fabric, &mut self.fabrics, &self.canvases, None);
             self.after_islands_changed();
@@ -2279,7 +3009,7 @@ impl App {
 
     /// Repack only the pieces of one fabric (its canvas changed).
     fn repack_fabric(&mut self, k: usize) {
-        if !self.unfolded {
+        if !self.has_pattern() {
             self.after_islands_changed();
             return;
         }
@@ -2289,25 +3019,37 @@ impl App {
         self.after_islands_changed();
     }
 
-    /// Unwrap only one fabric's pieces again and arrange them on its canvas.
-    fn unwrap_fabric(&mut self, k: usize) {
-        if !self.unfolded {
+    /// Lay one fabric's pieces out on its canvas. What is not unwrapped yet is unwrapped first;
+    /// flat pieces keep their shape, and pinned ones their place.
+    fn pack_fabric(&mut self, k: usize) {
+        let fresh = !self.mesh.polys.is_empty() && !self.unfolded;
+        if fresh {
             self.unwrap_all(true);
+        } else {
+            self.push_undo();
+        }
+        if !self.islands.iter().any(|i| i.fabric == k) {
+            self.message = format!("No piece is cut from {} yet", self.fabrics[k].name);
+            return;
+        }
+        let only = self.islands.iter().map(|i| i.fabric == k).collect();
+        self.start_pack(Some(only), Some(k));
+    }
+
+    /// Pin pieces to their place on the fabric, or let them go.
+    fn set_pin(&mut self, ids: &[usize], on: bool) {
+        if ids.is_empty() {
+            self.message = "Select a piece to pin".into();
             return;
         }
         self.push_undo();
-        let only: Vec<bool> = self.islands.iter().map(|i| i.fabric == k).collect();
-        let n = only.iter().filter(|&&o| o).count();
-        for (i, isl) in self.islands.iter_mut().enumerate() {
-            if only[i] {
-                unfold::flatten(&self.mesh, isl, &self.flat);
-                isl.paper = None;
+        for &i in ids {
+            if let Some(isl) = self.islands.get_mut(i) {
+                isl.pin = on;
             }
         }
-        self.sync_fabrics();
-        self.canvases = pattern::pack(&mut self.islands, &self.fabric, &mut self.fabrics, &self.canvases, Some(&only));
-        self.after_islands_changed();
-        self.message = format!("Unwrapped {n} piece{} of {} · {}", if n == 1 { "" } else { "s" }, self.fabrics[k].name, self.canvas_text(k, &self.fabrics[k]));
+        let s = if ids.len() == 1 { self.piece_label(ids[0]) } else { format!("{} pieces", ids.len()) };
+        self.message = if on { format!("{s} pinned: packing works around it") } else { format!("{s} unpinned") };
     }
 
     /// Paper size and direction pickers. Returns true when they changed.
@@ -2369,13 +3111,13 @@ impl App {
         if fb.force {
             egui::Grid::new(("force_grid", k)).num_columns(2).show(ui, |ui| {
                 ui.label("Width");
-                repack |= Self::len_field(ui, &mut fb.force_w, metric, (5.0, 2000.0));
+                repack |= Self::type_len(ui, ui.scope_id().with(("fw", k)), &mut fb.force_w, metric, (5.0, 2000.0));
                 ui.end_row();
                 ui.label("Length");
-                resized |= Self::len_field(ui, &mut fb.force_l, metric, (5.0, 5000.0));
+                resized |= Self::type_len(ui, ui.scope_id().with(("fl", k)), &mut fb.force_l, metric, (5.0, 5000.0));
                 ui.end_row();
                 ui.label("Selvage margin");
-                repack |= Self::len_field(ui, &mut fb.margin, metric, (0.0, 20.0));
+                repack |= Self::type_len(ui, ui.scope_id().with(("fm", k)), &mut fb.margin, metric, (0.0, 20.0));
                 ui.end_row();
             });
         } else {
@@ -2396,11 +3138,11 @@ impl App {
                     let step = fb.step();
                     egui::Grid::new(("canvas_grid", k)).num_columns(2).show(ui, |ui| {
                         ui.label("Width");
-                        repack |= Self::len_field(ui, &mut fb.roll_width, u, (5.0, 2000.0));
+                        repack |= Self::type_len(ui, ui.scope_id().with(("rw", k)), &mut fb.roll_width, u, (5.0, 2000.0));
                         ui.end_row();
                         ui.label("Length");
                         ui.horizontal(|ui| {
-                            resized |= Self::len_field(ui, &mut fb.length, u, (step, 100000.0));
+                            resized |= Self::type_len(ui, ui.scope_id().with(("rl", k)), &mut fb.length, u, (step, 100000.0));
                             let half = if yards { "½ yd" } else { "½ m" };
                             if ui.small_button(format!("− {half}")).clicked() {
                                 fb.length = ((fb.length - step) / step).round().max(1.0) * step;
@@ -2413,24 +3155,11 @@ impl App {
                         });
                         ui.end_row();
                         ui.label("Selvage margin");
-                        repack |= Self::len_field(ui, &mut fb.margin, u, (0.0, 20.0));
+                        repack |= Self::type_len(ui, ui.scope_id().with(("rm", k)), &mut fb.margin, u, (0.0, 20.0));
                         ui.end_row();
                     });
                     let total = if yards { format!("{:.2} yd", fb.length / 91.44) } else { format!("{:.2} m", fb.length / 100.0) };
                     ui.label(egui::RichText::new(format!("Fabric to buy: {total}")).small().weak());
-                    let rolls: &[(&str, f64)] = if yards {
-                        &[("36 in", 36.0 * 2.54), ("44/45 in", 45.0 * 2.54), ("54 in", 54.0 * 2.54), ("58/60 in", 60.0 * 2.54)]
-                    } else {
-                        &[("90 cm", 90.0), ("110 cm", 110.0), ("140 cm", 140.0), ("150 cm", 150.0), ("160 cm", 160.0)]
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        for &(label, w) in rolls {
-                            if ui.selectable_label((fb.roll_width - w).abs() < 0.05, label).on_hover_text("Common roll width").clicked() {
-                                fb.roll_width = w;
-                                repack = true;
-                            }
-                        }
-                    });
                 }
                 CanvasKind::Paper => {
                     repack |= Self::paper_picker(ui, fb, k);
@@ -2508,6 +3237,9 @@ impl App {
                         ui.label("Seam allowance");
                         allow_changed |= Self::len_field(ui, &mut self.fabrics[k].allowance, unit, (0.0, 10.0));
                         ui.end_row();
+                        ui.label("On relief seams").on_hover_text("Seam allowance along lines tagged Relief");
+                        allow_changed |= Self::len_field(ui, &mut self.fabrics[k].relief, unit, (0.0, 10.0));
+                        ui.end_row();
                         ui.label("Notes");
                         ui.add(egui::TextEdit::singleline(&mut self.fabrics[k].notes).hint_text("e.g. cotton twill, pre-washed").desired_width(160.0));
                         ui.end_row();
@@ -2519,6 +3251,7 @@ impl App {
                     {
                         flip_k = Some(k);
                     }
+                    self.pile_ui(ui, k);
                     ui.separator();
                     let (rp, rs, cp) = self.fabric_canvas_ui(ui, k);
                     if rp {
@@ -2530,7 +3263,7 @@ impl App {
                     resized |= rs;
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("⟳ Unwrap").on_hover_text("Unwrap and arrange only this fabric's pieces").clicked() {
+                        if ui.button("▦ Pack").on_hover_text("Lay only this fabric's pieces out on its canvas (unwraps them first if needed). Pinned pieces stay where they are").clicked() {
                             unwrap_k = Some(k);
                         }
                         if !sel.is_empty() && ui.button(format!("Use for {} selected", sel.len())).clicked() {
@@ -2543,17 +3276,9 @@ impl App {
                 });
         }
         if ui.button("+ Add fabric").clicked() {
-            self.push_undo();
             let used: Vec<[u8; 3]> = self.fabrics.iter().map(|f| f.color).collect();
             let color = PALETTE.iter().copied().find(|c| !used.contains(c)).unwrap_or(PALETTE[self.fabrics.len() % PALETTE.len()]);
-            let allowance = self.fabrics.last().map(|f| f.allowance).unwrap_or(1.0);
-            let mut fb = self.fabrics.last().cloned().unwrap_or_else(|| Fabric::new("", color, allowance));
-            fb.name = format!("Fabric {}", self.fabrics.len() + 1);
-            fb.color = color;
-            fb.notes.clear();
-            self.fabrics.push(fb);
-            self.fab_open = Some(self.fabrics.len() - 1);
-            self.after_islands_changed();
+            self.fab_open = Some(self.add_fabric(color));
         }
         // fabric edits can be undone: one step per drag or click, not one per frame
         let changed_any = repack_k.is_some() || resized || allow_changed;
@@ -2580,7 +3305,7 @@ impl App {
         } else if let Some(k) = assign {
             self.set_pieces_fabric(&sel, k);
         } else if let Some(k) = unwrap_k {
-            self.unwrap_fabric(k);
+            self.pack_fabric(k);
         } else if let Some(k) = flip_k {
             // the pieces already on this fabric follow the new setting
             self.push_undo();
@@ -2614,7 +3339,7 @@ impl App {
         Self::section(ui, "Layout");
         let mut changed = false;
         egui::Grid::new("layout_grid").num_columns(2).show(ui, |ui| {
-            ui.label("Gap between pieces");
+            ui.label("Gap between pieces").on_hover_text("Space kept between the cut lines. 0: they touch");
             changed |= Self::len_field(ui, &mut self.fabric.gap, unit, (0.0, 20.0));
             ui.end_row();
             ui.label("Piece direction");
@@ -2634,7 +3359,8 @@ impl App {
         } else if changed {
             self.repack_all();
         }
-        if self.unfolded {
+        self.printer_ui(ui);
+        if self.has_pattern() {
             ui.add_space(4.0);
             egui::Frame::new().fill(Color32::from_rgb(0x26, 0x33, 0x26)).corner_radius(4).inner_margin(6).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2656,6 +3382,9 @@ impl App {
                     ui.label(egui::RichText::new(format!("    pieces use {:.2} of {:.2} m² ({:.0}%)", used, canvas, used / canvas.max(1e-9) * 100.0)).small().weak());
                 }
             });
+            if let Some(w) = self.cross_warning() {
+                ui.colored_label(C_WARN, format!("⚠ {w}"));
+            }
             if let Some(w) = self.layout_warning() {
                 ui.colored_label(C_WARN, format!("⚠ {w}"));
             }
@@ -2673,11 +3402,164 @@ impl App {
         }
     }
 
+    /// Pile (fur) of one fabric: length (0 = no pile) and density. The fur preview, and how the
+    /// strands lie, are set from the 3D view (Fur button) and the Grain tool.
+    fn pile_ui(&mut self, ui: &mut egui::Ui, k: usize) {
+        let id = ui.scope_id().with(("pile_len", k));
+        egui::Grid::new(("pile_grid", k)).num_columns(2).show(ui, |ui| {
+            ui.label("Pile length").on_hover_text("How long the fur is; 0 = no pile");
+            if Self::type_len(ui, id, &mut self.fabrics[k].pile.length, Unit::Cm, (0.0, 30.0)) && self.fabrics[k].pile.length > 0.0 {
+                self.show_fur = true;
+            }
+            ui.end_row();
+            if self.fabrics[k].pile.length > 0.0 {
+                ui.label("Density");
+                ui.add(egui::Slider::new(&mut self.fabrics[k].pile.density, 5.0..=100.0).suffix(" %").max_decimals(0));
+                ui.end_row();
+            }
+        });
+    }
+
+    /// A length the person types in (shown in `unit`, kept in cm). Applied on Enter or when
+    /// the field loses focus. Returns true when the value changed.
+    fn type_len(ui: &mut egui::Ui, id: egui::Id, value_cm: &mut f64, unit: Unit, range_cm: (f64, f64)) -> bool {
+        let k = unit.to_cm();
+        let shown = {
+            let t = format!("{:.3}", *value_cm / k);
+            let t = t.trim_end_matches('0').trim_end_matches('.').to_string();
+            if t.is_empty() || t == "-" { "0".to_string() } else { t }
+        };
+        let tid = id.with("text");
+        let mut text: String = ui.data_mut(|d| d.get_temp::<String>(tid)).unwrap_or(shown);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(64.0).horizontal_align(egui::Align::RIGHT));
+            ui.label(egui::RichText::new(unit.label()).weak());
+            if r.has_focus() {
+                ui.data_mut(|d| d.insert_temp(tid, text.clone()));
+            } else {
+                if r.lost_focus() {
+                    let clean: String = text.trim().replace(',', ".").chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+                    if let Ok(v) = clean.parse::<f64>() {
+                        let cm = (v * k).clamp(range_cm.0, range_cm.1);
+                        if (cm - *value_cm).abs() > 1e-9 {
+                            *value_cm = cm;
+                            changed = true;
+                        }
+                    }
+                }
+                ui.data_mut(|d| d.remove::<String>(tid));
+            }
+        });
+        changed
+    }
+
+    /// Home printer: safe zone (how close to the paper edge it prints) and calibration.
+    fn printer_ui(&mut self, ui: &mut egui::Ui) {
+        let any_paper = self.fabrics.iter().any(|f| f.is_paper() || f.has_preview());
+        Self::section(ui, "Printer");
+        ui.label(egui::RichText::new("Home printers leave a blank border. Pieces are tiled inside this safe zone; print the test page to measure yours.").small().weak());
+        let mut margins_changed = false;
+        let mut done = false;
+        let p = &mut self.fabric.printer;
+        egui::Grid::new("printer_grid").num_columns(4).show(ui, |ui| {
+            let mut mm = |ui: &mut egui::Ui, label: &str, v: &mut f64| {
+                ui.label(label);
+                let mut x = *v * 10.0;
+                let r = ui.add(egui::DragValue::new(&mut x).speed(0.1).range(0.0..=40.0).suffix(" mm").max_decimals(1));
+                if r.changed() {
+                    *v = x / 10.0;
+                    margins_changed = true;
+                }
+                done |= r.drag_stopped() || r.lost_focus();
+            };
+            mm(ui, "Top", &mut p.margin[0]);
+            mm(ui, "Right", &mut p.margin[1]);
+            ui.end_row();
+            mm(ui, "Bottom", &mut p.margin[2]);
+            mm(ui, "Left", &mut p.margin[3]);
+            ui.end_row();
+        });
+        ui.label(egui::RichText::new("Calibration: what the 100 mm bars of the test page measure").small());
+        egui::Grid::new("printer_cal").num_columns(4).show(ui, |ui| {
+            for (axis, s) in ["X bar", "Y bar"].iter().zip(p.scale.iter_mut()) {
+                ui.label(*axis);
+                let mut measured = 100.0 / *s;
+                if ui.add(egui::DragValue::new(&mut measured).speed(0.05).range(80.0..=120.0).suffix(" mm").max_decimals(2)).changed() {
+                    *s = 100.0 / measured;
+                }
+            }
+            ui.end_row();
+        });
+        if p.scale != [1.0, 1.0] {
+            ui.label(egui::RichText::new(format!("Sheets print at {:.2}% × {:.2}% to make up for it", p.scale[0] * 100.0, p.scale[1] * 100.0)).small().weak());
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Test page (PDF)…").on_hover_text("A page with bars to measure and rulers to find your printer's border").clicked() {
+                let paper = self.fabrics.iter().find(|f| f.is_paper() || f.has_preview()).map(|f| f.sheet()).unwrap_or((21.0, 29.7));
+                self.export_calibration(paper);
+            }
+            if ui.add_enabled(any_paper, egui::Button::new("▤ Print preview")).on_hover_text("See each sheet as it will print, with the border your printer cannot reach").clicked() {
+                self.show_print = true;
+            }
+            if ui.add_enabled(any_paper && self.has_pattern(), egui::Button::new("Export sheets (one PDF)…")).on_disabled_hover_text("Set a fabric to Paper, or turn on Export to paper").clicked() {
+                self.export_pdf(None);
+            }
+        });
+        // a new safe zone changes the tile size: re-tile the printed pieces
+        if margins_changed {
+            self.printer_dirty = true;
+        }
+        if self.printer_dirty && (done || !ui.input(|i| i.pointer.any_down())) {
+            self.printer_dirty = false;
+            self.retile_paper();
+        }
+    }
+
+    /// Lay the printed pieces out again after the printer safe zone changed.
+    fn retile_paper(&mut self) {
+        if !self.has_pattern() {
+            return;
+        }
+        for k in 0..self.fabrics.len() {
+            if self.fabrics[k].is_paper() {
+                self.repack_fabric(k);
+            }
+        }
+        for k in 0..self.fabrics.len() {
+            if self.fabrics[k].has_preview() {
+                for isl in self.islands.iter_mut().filter(|i| i.fabric == k) {
+                    isl.paper = None;
+                }
+                self.refresh_canvases();
+                pattern::pack_copies(&mut self.islands, &self.fabric, &mut self.fabrics, &self.canvases, k, false);
+            }
+        }
+        self.after_islands_changed();
+    }
+
     fn tab_pieces(&mut self, ui: &mut egui::Ui) {
+        self.piece_list(ui);
+        self.scans_ui(ui);
+        self.curves_ui(ui);
+    }
+
+    fn piece_list(&mut self, ui: &mut egui::Ui) {
         Self::section(ui, "Pieces");
         if self.islands.is_empty() {
-            ui.label("No pieces yet: cut seams and unwrap (U).");
+            ui.label(if self.mesh.polys.is_empty() {
+                "No pieces yet: open a model, or bring in paper pieces with Capture."
+            } else if self.shut > 0 {
+                "No pieces yet: this model is closed all around. Draw a first line on it."
+            } else {
+                "No pieces yet: unwrap (U)."
+            });
             return;
+        }
+        let (n, set) = self.islands.iter().filter(|i| i.scan.is_none()).fold((0, 0), |(n, s), i| (n + 1, s + i.grain as usize));
+        if set < n {
+            ui.label(egui::RichText::new(format!("Grain set on {set} of {n} · use the Grain tool (⇡) on the model")).small().color(Color32::from_rgb(0xe8, 0xc8, 0x90)));
         }
         ui.label(egui::RichText::new("Click to select · F2 rename · F3 fabric · F4 direction").small().weak());
         enum Act {
@@ -2688,6 +3570,7 @@ impl App {
             Fabric(usize, usize),
             Rename(usize, String),
             Pick(usize),
+            Pin(usize, bool),
         }
         let mut act: Option<Act> = None;
         for i in 0..self.islands.len() {
@@ -2710,7 +3593,8 @@ impl App {
             let dir = isl.dir;
             let cur_deg = isl.angle.to_degrees().rem_euclid(360.0);
             let fab = isl.fabric;
-            let warn = self.overlaps.iter().any(|&(x, y)| x == i || y == i) || self.outside.contains(&i);
+            let crossed = self.crossed.get(i).is_some_and(|c| !c.is_empty());
+            let warn = crossed || self.overlaps.iter().any(|&(x, y)| x == i || y == i) || self.outside.contains(&i);
             let card = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| egui::Frame::new()
                 .fill(if selected { Color32::from_rgb(0x3d, 0x4a, 0x5e) } else { Color32::from_rgb(0x38, 0x38, 0x38) })
                 .stroke(if warn { Stroke::new(1.0, C_WARN) } else { Stroke::NONE })
@@ -2724,7 +3608,7 @@ impl App {
                         if Self::swatch(ui, [col.r(), col.g(), col.b()], 18.0, false).on_hover_text(format!("{fname} · click to change (F3)")).clicked() {
                             act = Some(Act::Pick(i));
                         }
-                        let w = (ui.available_width() - 165.0).max(70.0);
+                        let w = (ui.available_width() - 195.0).max(60.0);
                         let te = ui.add(egui::TextEdit::singleline(&mut name).desired_width(w));
                         if te.changed() {
                             act = Some(Act::Rename(i, name.clone()));
@@ -2747,10 +3631,19 @@ impl App {
                         {
                             act = Some(Act::Mirror(i));
                         }
+                        let pin = self.islands[i].pin;
+                        let r = ui.add(egui::Button::new(" ").small().min_size(Vec2::new(22.0, 18.0)).selected(pin)).on_hover_text(if pin { "Pinned: packing leaves it where it is · click to let it go" } else { "Pin: packing leaves this piece where it is" });
+                        paint_pin(ui.painter(), r.rect.center(), 0.9, if pin { Color32::WHITE } else { Color32::from_gray(190) });
+                        if r.clicked() {
+                            act = Some(Act::Pin(i, !pin));
+                        }
                     });
+                    if crossed {
+                        ui.label(egui::RichText::new("⚠ crosses over itself: cut it with a relief seam").small().color(C_WARN));
+                    }
                     if selected {
                         ui.horizontal(|ui| {
-                            ui.label("Direction");
+                            ui.label("Grain direction");
                             let mut deg = cur_deg;
                             let r = ui.add(egui::DragValue::new(&mut deg).speed(1.0).suffix("°").max_decimals(1));
                             if r.changed() {
@@ -2758,7 +3651,7 @@ impl App {
                             } else if r.drag_started() {
                                 act = Some(Act::Dir(i, Some(cur_deg), true));
                             }
-                            if dir.is_some() && ui.small_button("×").on_hover_text("Back to the automatic direction").clicked() {
+                            if dir.is_some() && ui.small_button("×").on_hover_text("No grain set: back to the automatic direction").clicked() {
                                 act = Some(Act::Dir(i, None, true));
                             }
                         });
@@ -2796,7 +3689,9 @@ impl App {
                     self.push_undo();
                 }
                 self.set_piece_dir(i, d);
+                self.mirror_grain(&[i]);
             }
+            Some(Act::Pin(i, on)) => self.set_pin(&[i], on),
             Some(Act::Fabric(i, k)) => self.set_pieces_fabric(&[i], k),
             Some(Act::Rename(i, n)) => {
                 self.islands[i].name = n;
@@ -2817,15 +3712,20 @@ impl App {
             return;
         }
         Self::section(ui, "Subdivision");
-        ui.label(format!("Level {} · {} faces", self.subd_stack.len(), self.mesh.polys.len()));
+        ui.label(format!("Level {} · {} faces", self.subd_stack.len(), self.surf.mesh.polys.len()));
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.subd_smooth, true, "Smooth").on_hover_text("Rounds the shape (Catmull-Clark)");
             ui.selectable_value(&mut self.subd_smooth, false, "Simple").on_hover_text("Splits every face, keeps the shape exactly");
         });
         let mut act = 0;
         ui.horizontal(|ui| {
-            if ui.button("▲ Subdivide").on_hover_text("Split every face into smaller ones").clicked() {
+            let busy = self.bg_subd.is_some();
+            if ui.add_enabled(!busy, egui::Button::new("▲ Subdivide")).on_hover_text("Split every face into smaller ones (done in the background)").clicked() {
                 act = 1;
+            }
+            if busy {
+                ui.spinner();
+                ui.label(egui::RichText::new("refining…").weak());
             }
             if ui
                 .add_enabled(!self.subd_stack.is_empty(), egui::Button::new("▼ Unsubdivide"))
@@ -2889,13 +3789,7 @@ impl App {
 
     fn tab_view(&mut self, ui: &mut egui::Ui) {
         Self::section(ui, "3D viewport");
-        ui.horizontal(|ui| {
-            ui.label("Path preview colour");
-            let mut c = [self.path_color.r(), self.path_color.g(), self.path_color.b()];
-            if ui.color_edit_button_srgb(&mut c).on_hover_text("Colour of the Shift path preview").changed() {
-                self.path_color = Color32::from_rgb(c[0], c[1], c[2]);
-            }
-        });
+        ui.checkbox(&mut self.show_nav_gizmo, "Show rotate, pan and zoom gizmos").on_hover_text("The axis ball and the pan / zoom buttons in the corner of the 3D view; mouse and keys keep working without them");
         ui.checkbox(&mut self.cam.ortho, "Orthographic (5)");
         ui.checkbox(&mut self.emulate_mmb, "Emulate 3 button mouse (Alt LMB orbits)");
         Self::section(ui, "Measurements");
@@ -3060,6 +3954,7 @@ impl App {
             for &i in &ids {
                 self.set_piece_dir(i, d);
             }
+            self.mirror_grain(&ids);
         }
         if cancel {
             if let Some(s) = self.undo.pop() {

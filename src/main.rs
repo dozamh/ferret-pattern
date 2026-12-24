@@ -1,9 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cut;
+mod scan;
+mod solve;
+mod drawn;
 mod io;
 mod mesh;
+mod nest;
 mod pattern;
+mod pdf;
+mod surface;
 mod unfold;
 mod view3d;
 
@@ -24,7 +31,8 @@ fn main() -> eframe::Result<()> {
         .with_icon(Arc::new(icon))
         .with_inner_size([1600.0, 920.0])
         .with_min_inner_size([900.0, 560.0]);
-    if shot_path.is_some() {
+    let quiet = shot_path.is_some() || args.iter().any(|a| a == "--play");
+    if quiet {
         viewport = viewport.with_active(false);
         #[cfg(target_os = "windows")]
         {

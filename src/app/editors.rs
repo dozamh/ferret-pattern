@@ -1,8 +1,12 @@
 //! The two editors (3D viewport and pattern), popup menus and the --screenshot capture.
 
 use super::*;
+use crate::drawn::Tag;
 use crate::view3d;
 use egui::{Align2, FontId, Shape, StrokeKind};
+
+/// Pixels from the center line within which the Grain tool snaps to it.
+const GRAIN_NEAR: f32 = 16.0;
 
 type Proj = Vec<Option<(Pos2, f64)>>;
 
@@ -52,19 +56,17 @@ impl App {
         );
         match which {
             Area::View3D => {
-                child
-                    .selectable_value(&mut self.sel_mode, SelMode::Edge, "╱ Edges")
-                    .on_hover_text("Click edges to select them (Tab)");
-                child
-                    .selectable_value(&mut self.sel_mode, SelMode::Piece, "◩ Pieces")
-                    .on_hover_text("Click the model to select whole pieces (Tab)");
-                child.separator();
-                child.toggle_value(&mut self.show_grain3d, "⇡ Grain").on_hover_text("Small arrows printed on each face show which way the fabric grain runs");
+                child.toggle_value(&mut self.show_grain3d, "⇡ Grain").on_hover_text("Arrows on the pieces whose grain you set with the Grain tool");
                 child.toggle_value(&mut self.show_letters3d, "A Letters").on_hover_text("Show the seam letters on the model");
+                if child.toggle_value(&mut self.show_seams, "┄ Seams").on_hover_text("Off: normal and relief seams are hidden, only the lines tagged as Marking stay").changed() {
+                    self.hide_pick();
+                }
+                child.toggle_value(&mut self.show_fur, "≋ Fur").on_hover_text("Preview the pile of furry fabrics (set the pile length in each fabric's card)");
                 child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.selectable_value(&mut self.shade3, Shade3::Stretch, "Stretch");
-                    ui.selectable_value(&mut self.shade3, Shade3::Pieces, "Colours");
-                    ui.selectable_value(&mut self.shade3, Shade3::Solid, "Solid");
+                    ui.selectable_value(&mut self.shade3, Shade3::Stretch, "Stretch").on_hover_text("How much each part of the fabric is stretched or squeezed");
+                    ui.selectable_value(&mut self.shade3, Shade3::Pieces, "Colours").on_hover_text("Each piece in its fabric colour");
+                    ui.selectable_value(&mut self.shade3, Shade3::Random, "Pieces").on_hover_text("Every seam piece in its own random colour");
+                    ui.selectable_value(&mut self.shade3, Shade3::Solid, "Solid").on_hover_text("The model with no colours");
                 });
             }
             _ => {
@@ -144,7 +146,9 @@ impl App {
         let gizmo_r = 48.0f32;
         let pan_btn = Pos2::new(gizmo_c.x, gizmo_c.y + gizmo_r + 26.0);
         let zoom_btn = Pos2::new(gizmo_c.x, pan_btn.y + 34.0);
-        let on_widget = |p: Pos2| p.distance(gizmo_c) <= gizmo_r || p.distance(pan_btn) <= 14.0 || p.distance(zoom_btn) <= 14.0;
+        let giz = self.show_nav_gizmo;
+        let panel = self.panel_rect;
+        let on_widget = |p: Pos2| giz && (p.distance(gizmo_c) <= gizmo_r || p.distance(pan_btn) <= 14.0 || p.distance(zoom_btn) <= 14.0) || panel.contains(p);
 
         let (mods, scroll, zoom_d, mmb_down, lmb_down, rmb_down, delta, press_origin) = ui.input(|i| {
             (
@@ -168,10 +172,15 @@ impl App {
         }
         if resp.drag_started() {
             let origin = press_origin.unwrap_or(rect.center());
-            let mmb_like = mmb_down || (self.emulate_mmb && mods.alt && lmb_down);
+            let mmb_like = mmb_down || (mods.alt && lmb_down);
             // left drag on empty space: orbit (on the model: selection box) · right drag: pan
             let (_, proj0, _) = self.project_all(rect);
             let on_mesh = self.tri_at(&proj0, origin).is_some();
+            let near_line = self.drawing.is_none()
+                && (self.tip_at(rect, origin).is_some()
+                    || self.point_at(rect, origin).is_some()
+                    || (self.tool == Tool::Select && self.curve_at(rect, origin).is_some())
+                    || (self.is_draw_tool() && (self.draw_mode == DrawMode::Around || self.target(rect, origin, None, !mods.command).is_some())));
             let nav = |mods: egui::Modifiers| {
                 if mods.shift {
                     Drag3::Pan
@@ -181,19 +190,38 @@ impl App {
                     Drag3::Orbit
                 }
             };
-            self.drag3 = if origin.distance(gizmo_c) <= gizmo_r && lmb_down {
+            self.drag3 = if giz && origin.distance(gizmo_c) <= gizmo_r && lmb_down {
                 Drag3::Gizmo
-            } else if origin.distance(pan_btn) <= 14.0 && lmb_down {
+            } else if giz && origin.distance(pan_btn) <= 14.0 && lmb_down {
                 Drag3::Pan
-            } else if origin.distance(zoom_btn) <= 14.0 && lmb_down {
+            } else if giz && origin.distance(zoom_btn) <= 14.0 && lmb_down {
                 Drag3::Zoom
-            } else if mmb_like || (lmb_down && !on_mesh) {
+            } else if mmb_like || (lmb_down && !on_mesh && !near_line) {
                 nav(mods)
             } else if rmb_down {
                 Drag3::Pan
-            } else if lmb_down && self.tool == Tool::SeamBrush {
-                self.push_undo();
-                Drag3::Paint { clear: mods.command, last: None }
+            } else if lmb_down && (self.drawing.is_some() || self.tool == Tool::Point) {
+                nav(mods)
+            } else if let Some(g) = Some(()).filter(|_| lmb_down).and_then(|_| self.grab(rect, origin)) {
+                g
+            } else if lmb_down && self.is_draw_tool() {
+                match self.draw_mode {
+                    DrawMode::Around => Drag3::Around { from: origin },
+                    _ => {
+                        self.sel_curve = None;
+                        self.sel_point = None;
+                        self.stroke_add(rect, origin, !mods.command, mods.shift);
+                        Drag3::Stroke
+                    }
+                }
+            } else if lmb_down && self.tool == Tool::Grain {
+                match self.tri_at(&proj0, origin) {
+                    Some(t) if self.piece_of_tri(t).is_some() => Drag3::Grain { tri: t, from: origin },
+                    _ => {
+                        self.message = "Unwrap first (U), then drag on a piece to set its grain".into();
+                        Drag3::None
+                    }
+                }
             } else if lmb_down {
                 Drag3::Box(origin)
             } else {
@@ -215,42 +243,29 @@ impl App {
 
         let (basis, proj, front) = self.project_all(rect);
 
+        if self.tool == Tool::Point && hovered {
+            self.probe = pointer.filter(|p| !navigating && !on_widget(*p)).and_then(|p| self.probe_3d(rect, p));
+        }
+
         // hover
-        self.hover_edge = None;
+        self.hover_curve = None;
         let mut hover_piece3 = None;
         if let Some(p) = pointer {
-            if hovered && !navigating && !on_widget(p) && self.popup.is_none() && self.rename.is_none() {
-                if self.sel_mode == SelMode::Piece && self.tool == Tool::Select {
-                    hover_piece3 = self.tri_at(&proj, p).and_then(|t| self.piece_of_tri(t));
-                    self.hover_piece = hover_piece3;
-                } else {
-                    self.hover_edge = self.pick_edge(&proj, &front, p);
-                    self.hover_piece = self.tri_at(&proj, p).and_then(|t| self.piece_of_tri(t));
+            if hovered && !navigating && !on_widget(p) && self.popup.is_none() && self.rename.is_none() && matches!(self.drag3, Drag3::None) {
+                if self.tool == Tool::Select {
+                    self.hover_curve = self.curve_at(rect, p);
+                }
+                let piece = self.tri_at(&proj, p).and_then(|t| self.piece_of_tri(t));
+                self.hover_piece = piece;
+                if self.tool == Tool::Select && self.hover_curve.is_none() && self.point_at(rect, p).is_none() {
+                    hover_piece3 = piece;
                 }
             }
-        }
-        // Maya-style: with an edge picked, holding Shift previews the shortest path to the hovered edge
-        let edge_mode = self.tool == Tool::SeamBrush || self.sel_mode == SelMode::Edge;
-        match (self.active_edge, self.hover_edge) {
-            (Some(a), Some(h)) if edge_mode && mods.shift && !mods.alt && !navigating && a != h => {
-                let fresh = !matches!(&self.path_preview, Some((pa, ph, _)) if *pa == a && *ph == h);
-                if fresh {
-                    let path = self.edge_path(a, h);
-                    self.path_preview = Some((a, h, path));
-                }
-            }
-            _ => self.path_preview = None,
-        }
-        // with mirror cuts on, show the twin of the hovered edge too
-        self.hover_twin = None;
-        if self.sym_on {
-            self.ensure_sym_map();
-            self.hover_twin = self.hover_edge.and_then(|e| self.mirror_edge(e));
         }
 
         if resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(p) = pointer {
-                if let Some(axis) = self.gizmo_hit(&basis, gizmo_c, gizmo_r, p) {
+                if let Some(axis) = self.gizmo_hit(&basis, gizmo_c, gizmo_r, p).filter(|_| giz) {
                     let (yaw, pitch) = match axis {
                         0 => (90.0, 0.0),
                         1 => (-90.0, 0.0),
@@ -261,33 +276,50 @@ impl App {
                     };
                     self.cam.set_view(yaw, pitch);
                 } else if on_widget(p) {
-                } else if self.sel_mode == SelMode::Piece && self.tool == Tool::Select {
-                    self.click_piece(hover_piece3, mods);
-                } else {
-                    self.click_edge(mods);
+                } else if self.tool == Tool::Point {
+                    self.probe_set = self.probe_3d(rect, p);
+                } else if self.is_draw_tool() {
+                    // the second click of a double click only finishes the line
+                    if !resp.double_clicked() {
+                        self.pen_click(rect, p, mods);
+                    }
+                } else if self.tool == Tool::Select && self.tip_at(rect, p).is_none() {
+                    self.sel_opening = None;
+                    if let Some((ci, k)) = self.point_at(rect, p) {
+                        self.sel_curve = Some(ci);
+                        self.sel_point = Some(k);
+                        self.message = "Point picked · drag it, or its blue handles, to reshape · Delete removes it".into();
+                    } else if self.pick_line(rect, p, mods.shift) {
+                    } else if let Some(o) = self.opening_at(rect, p) {
+                        self.sel_curve = None;
+                        self.sel_point = None;
+                        self.sel_opening = Some(o);
+                    } else {
+                        self.sel_curve = None;
+                        self.sel_point = None;
+                        self.click_piece(hover_piece3, mods);
+                    }
                 }
             }
         }
-        if resp.double_clicked() && self.sel_mode == SelMode::Piece && hover_piece3.is_some() {
-            self.start_rename();
+        if resp.double_clicked() && !pointer.is_some_and(on_widget) {
+            if self.is_draw_tool() {
+                if self.drawing.is_some() {
+                    self.finish_drawing(false);
+                }
+            } else if self.tool == Tool::Select {
+                let p = pointer.unwrap_or_default();
+                if self.point_at(rect, p).is_none() && !self.insert_point(rect, p) && hover_piece3.is_some() {
+                    self.start_rename();
+                }
+            }
         }
-        // three clicks on an edge: the whole loop around the model (same as Alt click)
-        if resp.triple_clicked() && !(self.sel_mode == SelMode::Piece && self.tool == Tool::Select) && self.hover_edge.is_some() {
-            let mut m = mods;
-            m.alt = true;
-            self.click_edge(m);
-        }
-        if let Drag3::Paint { clear, last } = self.drag3 {
-            if resp.dragged() {
-                if let Some(e) = self.hover_edge {
-                    let run = match last {
-                        Some(l) if l != e => self.edge_path(l, e),
-                        _ => vec![e],
-                    };
-                    for x in run {
-                        self.set_seam(x, !clear);
-                    }
-                    self.drag3 = Drag3::Paint { clear, last: Some(e) };
+        if resp.dragged() {
+            if let Some(p) = pointer {
+                match self.drag3 {
+                    Drag3::Stroke => self.stroke_add(rect, p, !mods.command, mods.shift),
+                    Drag3::EditPt { .. } | Drag3::EditHandle { .. } | Drag3::Pull { .. } => self.edit_step(rect, p, mods),
+                    _ => {}
                 }
             }
         }
@@ -299,21 +331,93 @@ impl App {
         }
         if resp.drag_stopped() {
             match std::mem::replace(&mut self.drag3, Drag3::None) {
-                Drag3::Paint { .. } => self.seams_changed(),
                 Drag3::Box(o) => {
                     if let Some(p) = pointer {
                         self.box_select_3d(Rect::from_two_pos(o, p), &proj, &front, mods);
+                    }
+                }
+                Drag3::Stroke => self.stroke_end(rect, pointer, !mods.command, mods.shift),
+                Drag3::Around { from } => {
+                    if let Some(p) = pointer {
+                        self.around_end(rect, from, p, mods.shift);
+                    }
+                }
+                d @ (Drag3::EditPt { .. } | Drag3::EditHandle { .. } | Drag3::Pull { .. }) => {
+                    self.drag3 = d;
+                    self.edit_end();
+                }
+                Drag3::Grain { tri, from } => {
+                    if let Some(p) = pointer.filter(|p| p.distance(from) > 6.0) {
+                        let line = self.grain_snap(rect, from, p, !mods.command);
+                        let (a, b) = line.unwrap_or((from, p));
+                        // the drag reads where it starts, on the center line when it snapped there
+                        let (tri, a) = match self.tri_at(&proj, a).filter(|&t| self.piece_of_tri(t).is_some()) {
+                            Some(t) => (t, a),
+                            None => (tri, from),
+                        };
+                        if let Some((i, mut g)) = self.grain_from_drag(&proj, tri, a, a + (b - line.map_or(from, |l| l.0))) {
+                            if line.is_some() {
+                                // exactly along the center, not a hair to the side
+                                g[self.sym_axis] = 0.0;
+                                g = mesh::norm(g);
+                            }
+                            let at = self.surface_at(rect, a).map(|s| self.surf.pt(&s));
+                            self.push_undo();
+                            match self.set_piece_grain(i, g, at) {
+                                Some(deg) => {
+                                    let alone = self.islands.len() == 1;
+                                    let both = self.mirror_grain(&[i]) > 0;
+                                    self.message = format!(
+                                        "{}: grain set{} ({:.0}° on the fabric){}",
+                                        self.piece_label(i),
+                                        if line.is_some() { " along the center line" } else { "" },
+                                        deg.round().rem_euclid(360.0),
+                                        if both { " · mirrored on the other side" } else if alone { " · the whole model is one piece: cut seams to give parts their own grain" } else { " · other pieces keep theirs" }
+                                    );
+                                }
+                                None => self.message = "Could not read a direction from that drag: drag a bit longer across the piece".into(),
+                            }
+                        }
                     }
                 }
                 _ => {}
             }
         }
 
+        // a drawn line may have cut the model this frame: project it again
+        let (proj, front) = if proj.len() != self.mesh.pos.len() || front.len() != self.mesh.tris.len() {
+            let (_, p, f) = self.project_all(rect);
+            (p, f)
+        } else {
+            (proj, front)
+        };
+        let hover_piece3 = hover_piece3.filter(|&i| i < self.islands.len());
         self.draw_mesh(&painter, rect, &proj, &front, hover_piece3);
-        self.draw_path_preview(&painter, &proj, &front);
+        self.draw_grain_arrows(&painter, rect);
+        let over = pointer.filter(|&p| (hovered || resp.dragged()) && !on_widget(p) && self.popup.is_none());
+        self.draw_curve_overlay(&painter, rect, over, mods);
+        if let (Drag3::Grain { from, .. }, Some(p)) = (&self.drag3, pointer) {
+            let line = self.grain_snap(rect, *from, p, !mods.command);
+            let (from, p) = line.unwrap_or((*from, p));
+            if p.distance(from) > 3.0 {
+                let d = (p - from).normalized();
+                let s = Vec2::new(-d.y, d.x);
+                let st = Stroke::new(3.0, C_ACCENT);
+                painter.line_segment([from, p], st);
+                painter.line_segment([p, p - d * 14.0 + s * 8.0], st);
+                painter.line_segment([p, p - d * 14.0 - s * 8.0], st);
+                painter.circle_filled(from, 4.0, C_ACCENT);
+                if line.is_some() {
+                    let at = p + Vec2::new(12.0, -10.0);
+                    painter.text(at + Vec2::splat(1.0), Align2::LEFT_BOTTOM, "center", FontId::proportional(12.0), Color32::BLACK);
+                    painter.text(at, Align2::LEFT_BOTTOM, "center", FontId::proportional(12.0), Color32::WHITE);
+                }
+            }
+        }
         if self.show_letters3d {
             self.draw_letters3d(&painter, &proj, &front);
         }
+        self.paint_probe_3d(&painter, rect);
         if let Some(r) = box_rect {
             painter.rect_filled(r, 0, Color32::from_rgba_unmultiplied(255, 255, 255, 12));
             painter.rect_stroke(r, 0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
@@ -327,7 +431,9 @@ impl App {
                 Color32::from_gray(170),
             );
         }
-        self.draw_gizmo(&painter, &basis, gizmo_c, gizmo_r, pan_btn, zoom_btn, pointer);
+        if giz {
+            self.draw_gizmo(&painter, &basis, gizmo_c, gizmo_r, pan_btn, zoom_btn, pointer);
+        }
         let vname = match (self.cam.yaw.round() as i64, self.cam.pitch.round() as i64) {
             (_, 90) => "Top",
             (_, -90) => "Bottom",
@@ -349,12 +455,18 @@ impl App {
             Align2::LEFT_TOP,
             format!(
                 "({}) {} · {}{}",
-                self.mesh.polys.len(),
+                self.surf.mesh.polys.len(),
                 self.mesh.name,
-                match (self.tool, self.sel_mode) {
-                    (Tool::SeamBrush, _) => "Seam tool",
-                    (_, SelMode::Edge) => "Edge select",
-                    (_, SelMode::Piece) => "Piece select",
+                match self.tool {
+                    Tool::Seam => match self.draw_mode {
+                        _ if self.stretch_shown() => "Draw a relief seam (stretch is on show)",
+                        DrawMode::Draw => "Draw a cut",
+                        DrawMode::Straight => "Draw a straight cut",
+                        DrawMode::Around => "Cut all the way around",
+                    },
+                    Tool::Point => "Point: the same place in both views",
+                    Tool::Grain => "Grain tool: drag on a piece",
+                    Tool::Select => "Select",
                 },
                 if self.sym_on { format!(" · Mirror {}", ["X", "Y", "Z"][self.sym_axis]) } else { String::new() }
             ),
@@ -362,21 +474,33 @@ impl App {
             Color32::from_gray(170),
         );
         if let Some(p) = pointer.filter(|_| hovered && !navigating) {
-            let tip = if let Some(i) = hover_piece3 {
-                Some(self.piece_label(i))
-            } else if let Some(e) = self.hover_edge.filter(|&e| self.seams[e]) {
-                self.chains.iter().find(|c| c.edges.contains(&e)).map(|c| format!("seam {} · {}", c.label, self.fmt_len(c.length)))
-            } else {
-                None
+            let tip = match hover_piece3 {
+                _ if on_widget(p) || !matches!(self.drag3, Drag3::None) || self.tool != Tool::Select => None,
+                Some(i) if self.opening_at(rect, p).is_none() => Some(self.piece_label(i)),
+                _ => self.seam_tip(rect, p),
             };
             if let Some(t) = tip {
                 painter.text(p + Vec2::new(14.0, -14.0), Align2::LEFT_BOTTOM, t, FontId::proportional(12.0), Color32::WHITE);
             }
         }
         if resp.secondary_clicked() && self.modal.is_none() {
-            if let Some(p) = pointer {
-                self.popup = Some((PopupKind::Seam, p));
+            if self.drawing.is_some() {
+                self.finish_drawing(false);
+            } else if let Some(p) = pointer {
+                self.menu_at(rect, p);
             }
+        }
+        self.curve_panel(ui, rect);
+    }
+
+    /// Lines that were just hidden are not picked any more.
+    fn hide_pick(&mut self) {
+        if self.sel_curve.and_then(|c| self.cs.curves.get(c)).is_some_and(|c| !self.shown(c)) {
+            self.sel_curve = None;
+            self.sel_point = None;
+        }
+        if !self.show_seams {
+            self.sel_opening = None;
         }
     }
 
@@ -400,149 +524,26 @@ impl App {
     }
 
     fn box_select_3d(&mut self, r: Rect, proj: &Proj, front: &[bool], mods: egui::Modifiers) {
-        if self.sel_mode == SelMode::Piece && self.tool == Tool::Select {
-            if !mods.shift && !mods.command {
-                self.isl_sel.iter_mut().for_each(|s| *s = false);
-            }
-            for (t, tri) in self.mesh.tris.iter().enumerate() {
-                if !front[t] {
-                    continue;
-                }
-                let Some(ii) = self.piece_of_tri(t) else { continue };
-                if let (Some(a), Some(b), Some(c)) = (proj[tri[0]], proj[tri[1]], proj[tri[2]]) {
-                    let cen = Pos2::new((a.0.x + b.0.x + c.0.x) / 3.0, (a.0.y + b.0.y + c.0.y) / 3.0);
-                    if r.contains(cen) {
-                        self.isl_sel[ii] = !mods.command;
-                    }
-                }
-            }
-            return;
-        }
         if !mods.shift && !mods.command {
-            self.sel.iter_mut().for_each(|s| *s = false);
+            self.isl_sel.iter_mut().for_each(|s| *s = false);
         }
-        for e in 0..self.mesh.edges.len() {
-            if !self.mesh.edge_real[e] {
+        for (t, tri) in self.mesh.tris.iter().enumerate() {
+            if !front[t] {
                 continue;
             }
-            let [a, b] = self.mesh.edges[e];
-            let vis = self.mesh.edge_tris[e].iter().any(|&t| front[t]);
-            if let (Some((pa, _)), Some((pb, _))) = (proj[a], proj[b]) {
-                if vis && r.contains(pa) && r.contains(pb) {
-                    self.sel[e] = !mods.command;
-                }
-            }
-        }
-    }
-
-    fn click_edge(&mut self, mods: egui::Modifiers) {
-        let Some(e) = self.hover_edge else {
-            // a click on empty space clears the selection (with either tool)
-            if !mods.shift {
-                self.deselect(Area::View3D);
-            }
-            return;
-        };
-        // Shift: the whole shortest path from the last picked edge (as previewed)
-        let path = mods.shift && !mods.alt && self.active_edge.is_some_and(|a| a != e);
-        let run: Vec<usize> = if mods.alt {
-            self.edge_loop(e)
-        } else if path {
-            match &self.path_preview {
-                Some((a, h, p)) if Some(*a) == self.active_edge && *h == e => p.clone(),
-                _ => self.edge_path(self.active_edge.unwrap(), e),
-            }
-        } else {
-            vec![e]
-        };
-        match self.tool {
-            Tool::Select => {
-                if mods.command && !mods.alt {
-                    // Ctrl: add or remove one edge
-                    self.sel[e] = !self.sel[e];
-                } else {
-                    if !(mods.shift || mods.command) {
-                        self.sel.iter_mut().for_each(|s| *s = false);
-                    }
-                    for x in run {
-                        self.sel[x] = true;
-                    }
-                }
-                self.active_edge = Some(e);
-            }
-            Tool::SeamBrush => {
-                self.push_undo();
-                let on = if mods.command {
-                    false
-                } else if mods.alt || path {
-                    // a Shift path (or loop) that runs along seams already cut removes them
-                    !run.iter().all(|&x| self.seams[x] || !self.mesh.edge_real[x])
-                } else {
-                    !self.seams[e]
-                };
-                for x in run {
-                    self.set_seam(x, on);
-                }
-                self.active_edge = Some(e);
-                self.seams_changed();
-            }
-        }
-        self.path_preview = None;
-    }
-
-    fn pick_edge(&self, proj: &Proj, front: &[bool], p: Pos2) -> Option<usize> {
-        let m = &self.mesh;
-        let mut surf = f64::INFINITY;
-        for tri in &m.tris {
+            let Some(ii) = self.piece_of_tri(t) else { continue };
             if let (Some(a), Some(b), Some(c)) = (proj[tri[0]], proj[tri[1]], proj[tri[2]]) {
-                if let Some(w) = view3d::in_tri(p, a.0, b.0, c.0) {
-                    let z = a.1 * w[0] as f64 + b.1 * w[1] as f64 + c.1 * w[2] as f64;
-                    surf = surf.min(z);
+                let cen = Pos2::new((a.0.x + b.0.x + c.0.x) / 3.0, (a.0.y + b.0.y + c.0.y) / 3.0);
+                if r.contains(cen) {
+                    self.isl_sel[ii] = !mods.command;
                 }
             }
         }
-        let tol = self.cam.dist * 0.02;
-        let mut best = None;
-        let mut best_d = 9.0f32;
-        for e in 0..m.edges.len() {
-            if !m.edge_real[e] {
-                continue;
-            }
-            let [a, b] = m.edges[e];
-            let (Some((pa, za)), Some((pb, zb))) = (proj[a], proj[b]) else { continue };
-            let (d, t) = view3d::seg_dist(p, pa, pb);
-            if d >= best_d {
-                continue;
-            }
-            if surf.is_finite() && !m.edge_tris[e].iter().any(|&t| front[t]) {
-                continue;
-            }
-            let z = za + (zb - za) * t as f64;
-            if surf.is_finite() && z > surf + tol {
-                continue;
-            }
-            best_d = d;
-            best = Some(e);
-        }
-        best
     }
 
     fn draw_mesh(&self, painter: &egui::Painter, rect: Rect, proj: &Proj, front: &[bool], hover_piece: Option<usize>) {
         let m = &self.mesh;
         let basis = self.cam.basis();
-        let basis_ref = &basis;
-        let grain = self.show_grain3d && self.unfolded;
-        // triangles still to draw per face; the arrow goes on top of the last one
-        let mut left = vec![0usize; m.polys.len()];
-        let mut parea = vec![0.0f64; m.polys.len()];
-        if grain {
-            for (t, tri) in m.tris.iter().enumerate() {
-                parea[m.tri_poly[t]] += m.tri_area[t];
-                if proj[tri[0]].is_some() && proj[tri[1]].is_some() && proj[tri[2]].is_some() {
-                    left[m.tri_poly[t]] += 1;
-                }
-            }
-        }
         let mut order: Vec<(f64, usize)> = Vec::with_capacity(m.tris.len());
         for (t, tri) in m.tris.iter().enumerate() {
             if let (Some(a), Some(b), Some(c)) = (proj[tri[0]], proj[tri[1]], proj[tri[2]]) {
@@ -554,146 +555,295 @@ impl App {
         order.sort_by(|a, b| front[a.1].cmp(&front[b.1]).then(b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)));
         let mut out = egui::Mesh::default();
         let light = mesh::norm(mesh::add(mesh::scale(basis.f, -1.0), mesh::scale(basis.u, 0.35)));
-        let piece_mode = self.sel_mode == SelMode::Piece && self.tool == Tool::Select;
+        // lines being dragged are painted by the overlay; the app's own openings are dashed
+        let mut hide = vec![false; m.edges.len()];
+        // markings and relief seams have their own colour; where lines share an edge they win
+        let mut paint: Vec<Option<Color32>> = vec![None; m.edges.len()];
+        for tag in [Tag::Relief, Tag::Marking] {
+            for (e, t) in self.cs.seam_tags().filter(|x| x.1 == tag) {
+                if let Some(x) = paint.get_mut(e) {
+                    *x = Some(super::curves::tag_color(t));
+                }
+            }
+        }
+        for ci in self.stale_curves() {
+            self.cs.curve_edges.get(ci).into_iter().flatten().for_each(|&e| hide[e] = true);
+        }
+        let mut opened = vec![false; m.edges.len()];
+        for (i, o) in self.cs.openings.iter().enumerate() {
+            if self.sel_opening != Some(i) {
+                for &e in &o.edges {
+                    if let Some(x) = opened.get_mut(e) {
+                        *x = true;
+                    }
+                }
+            }
+        }
+        let mut dashes: Vec<(Pos2, Pos2)> = Vec::new();
+        let cache = self.corner_normals();
+        let cn = &cache.1;
+        let lf = [light[0] as f32, light[1] as f32, light[2] as f32];
+        let fur = self.fur(rect);
         for &(_, t) in &order {
             let tri = m.tris[t];
-            let lam = mesh::dot(m.tri_normal[t], light).abs() as f32;
-            let k = if front[t] { 0.35 + 0.65 * lam } else { 0.25 + 0.3 * lam };
+            // soft shading: each corner lit by its smoothed normal
+            let ks: [f32; 3] = std::array::from_fn(|j| {
+                let n = cn.get(t).map(|c| c[j]).unwrap_or([m.tri_normal[t][0] as f32, m.tri_normal[t][1] as f32, m.tri_normal[t][2] as f32]);
+                let lam = (n[0] * lf[0] + n[1] * lf[1] + n[2] * lf[2]).abs();
+                if front[t] { 0.35 + 0.65 * lam } else { 0.25 + 0.3 * lam }
+            });
+            let ks = fur.as_ref().filter(|_| front[t]).map(|f| self.fur_ground(f, t)).unwrap_or(ks);
             let (ii, lt) = self.tri_island.get(t).copied().unwrap_or((usize::MAX, 0));
             let has = ii != usize::MAX && ii < self.islands.len();
             let base = match self.shade3 {
                 Shade3::Pieces if has => piece_color_of(ii, &self.islands[ii]),
+                Shade3::Random if has => auto_color(ii),
                 Shade3::Stretch if has => rgb(unfold::stretch_color(self.islands[ii].stretch[lt])),
                 _ => Color32::from_gray(200),
             };
-            let mut col = shade(base, k);
-            if !front[t] {
-                col = Color32::from_rgb((col.r() as f32 * 0.9 + 20.0) as u8, (col.g() as f32 * 0.7) as u8, (col.b() as f32 * 0.7) as u8);
-            }
-            if has && self.isl_sel.get(ii).copied().unwrap_or(false) {
-                col = Color32::from_rgb(
-                    (col.r() as f32 * 0.6 + 255.0 * 0.4) as u8,
-                    (col.g() as f32 * 0.6 + 160.0 * 0.4) as u8,
-                    (col.b() as f32 * 0.6) as u8,
-                );
-            } else if has && hover_piece == Some(ii) {
-                col = shade(col, 1.25);
-            }
+            // marking colour regions show with the fabric colours only; Solid has no colour at all
+            let base = match (self.shade3, self.cs.region.get(m.tri_poly[t]).copied().flatten()) {
+                (Shade3::Pieces, Some(c)) => Color32::from_rgb(c[0], c[1], c[2]),
+                _ => base,
+            };
+            let selected = has && self.isl_sel.get(ii).copied().unwrap_or(false);
+            let hovered = has && hover_piece == Some(ii);
+            let tint = |k: f32| {
+                let mut col = shade(base, k);
+                if !front[t] {
+                    col = Color32::from_rgb((col.r() as f32 * 0.9 + 20.0) as u8, (col.g() as f32 * 0.7) as u8, (col.b() as f32 * 0.7) as u8);
+                }
+                if selected {
+                    col = Color32::from_rgb(
+                        (col.r() as f32 * 0.6 + 255.0 * 0.4) as u8,
+                        (col.g() as f32 * 0.6 + 160.0 * 0.4) as u8,
+                        (col.b() as f32 * 0.6) as u8,
+                    );
+                } else if hovered {
+                    col = shade(col, 1.25);
+                }
+                col
+            };
             let i0 = out.vertices.len() as u32;
-            for &v in &tri {
-                out.colored_vertex(proj[v].unwrap().0, col);
+            for (j, &v) in tri.iter().enumerate() {
+                out.colored_vertex(proj[v].unwrap().0, tint(ks[j]));
             }
             out.add_triangle(i0, i0 + 1, i0 + 2);
+            if let Some(f) = fur.as_ref().filter(|_| front[t]) {
+                let nor = cn.get(t).copied().unwrap_or([m.tri_normal[t].map(|x| x as f32); 3]);
+                self.fur_strands(f, &mut out, rect, t, &nor, &tint);
+            }
+            // no wireframe: only seams, markings, the open rim and what is picked or hovered
             for k in 0..3 {
                 let (a, b) = (tri[k], tri[(k + 1) % 3]);
                 let e = m.edge_id(a, b).unwrap();
                 if !m.edge_real[e] {
                     continue;
                 }
-                let hover = Some(e) == self.hover_edge || Some(e) == self.hover_twin;
-                let (w, c) = if self.sel[e] && !piece_mode {
-                    (2.4, if hover { Color32::from_rgb(0xff, 0xd0, 0x60) } else { C_SEL })
-                } else if hover {
-                    (2.4, Color32::WHITE)
+                let (w, c) = if hide[e] {
+                    continue;
+                } else if !self.show_seams && self.seams[e] && paint[e] != Some(super::curves::C_MARK) {
+                    continue;
+                } else if opened[e] {
+                    if front[t] {
+                        dashes.push((proj[a].unwrap().0, proj[b].unwrap().0));
+                    }
+                    (1.2, Color32::from_rgb(0xb0, 0x58, 0x4c))
                 } else if self.seams[e] {
-                    (2.2, C_SEAM)
+                    (if paint[e].is_some() { 2.8 } else { 2.2 }, paint[e].unwrap_or(C_SEAM))
+                } else if self.cs.mark.get(e).copied().unwrap_or(false) {
+                    (2.0, super::curves::C_GUIDE)
                 } else if m.edge_tris[e].len() == 1 {
-                    (1.4, Color32::from_rgb(0x20, 0x20, 0x20))
+                    (1.2, Color32::from_rgb(0x20, 0x20, 0x20))
                 } else {
-                    (1.0, Color32::from_rgba_unmultiplied(0, 0, 0, if piece_mode { 50 } else { 90 }))
+                    continue;
                 };
                 push_line(&mut out, proj[a].unwrap().0, proj[b].unwrap().0, w, c);
             }
-            // grain arrow lying flat on the face, drawn once the whole face is drawn
-            if grain {
-                let p = m.tri_poly[t];
-                left[p] -= 1;
-                if left[p] == 0 && front[t] && has {
-                    self.face_arrow(&mut out, basis_ref, rect, t, p, parea[p], col);
-                }
-            }
         }
         painter.add(Shape::mesh(out));
+    }
+
+    /// Smoothed normal at each triangle corner: the faces around the corner that bend less than
+    /// 60° from this one are averaged (sharper creases stay crisp). Kept until the model changes.
+    fn corner_normals(&self) -> std::cell::Ref<'_, (u64, Vec<[[f32; 3]; 3]>)> {
+        let m = &self.mesh;
+        let mut key = (m.tris.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (m.pos.len() as u64).rotate_left(21);
+        for p in m.pos.iter().step_by((m.pos.len() / 64).max(1)) {
+            key = key.rotate_left(7) ^ p[0].to_bits() ^ p[1].to_bits().rotate_left(13) ^ p[2].to_bits().rotate_left(29);
+        }
+        let stale = self.smooth_cache.borrow().0 != key || self.smooth_cache.borrow().1.len() != m.tris.len();
+        if stale {
+            let mut vt: Vec<Vec<usize>> = vec![Vec::new(); m.pos.len()];
+            for (t, tv) in m.tris.iter().enumerate() {
+                for &v in tv {
+                    vt[v].push(t);
+                }
+            }
+            let out: Vec<[[f32; 3]; 3]> = m
+                .tris
+                .iter()
+                .enumerate()
+                .map(|(t, tv)| {
+                    let nt = m.tri_normal[t];
+                    std::array::from_fn(|j| {
+                        let mut acc = [0.0f64; 3];
+                        for &u in &vt[tv[j]] {
+                            let nu = m.tri_normal[u];
+                            if mesh::dot(nu, nt) > 0.5 {
+                                acc = mesh::add(acc, mesh::scale(nu, m.tri_area[u].max(1e-12)));
+                            }
+                        }
+                        let n = if mesh::len(acc) > 1e-12 { mesh::norm(acc) } else { nt };
+                        [n[0] as f32, n[1] as f32, n[2] as f32]
+                    })
+                })
+                .collect();
+            *self.smooth_cache.borrow_mut() = (key, out);
+        }
+        self.smooth_cache.borrow()
+    }
+
+    /// The grain arrow of piece i on the model: a line lying on the surface along the fabric
+    /// grain, through the place where it was drawn (or the middle of the piece). Only pieces
+    /// whose grain was set have one.
+    pub(super) fn grain_line(&self, i: usize) -> Option<Vec<(mesh::V3, mesh::V3)>> {
+        let isl = self.islands.get(i).filter(|i| i.grain && !i.tris.is_empty())?;
+        let m = &self.mesh;
+        let (lt0, w) = isl.spot(m, isl.grain_at)?;
+        let uv: Vec<V2> = (0..isl.uv.len()).map(|k| isl.world_uv(k)).collect();
+        let c = isl.corner[lt0];
+        let p0 = [0, 1].map(|x| (0..3).map(|k| uv[c[k]][x] * w[k]).sum::<f64>());
+        // the same place on the model: walked along the flat piece, face by face
+        let place = |p: V2, near: usize| -> Option<(usize, mesh::V3, mesh::V3)> {
+            let inside = |lt: usize| -> Option<[f64; 3]> {
+                let c = isl.corner[lt];
+                let (a, b, d) = (uv[c[0]], uv[c[1]], uv[c[2]]);
+                let den = unfold::tri_area2(a, b, d);
+                if den.abs() < 1e-14 {
+                    return None;
+                }
+                let w = [unfold::tri_area2(p, b, d) / den, unfold::tri_area2(a, p, d) / den, unfold::tri_area2(a, b, p) / den];
+                w.iter().all(|x| *x > -1e-6).then_some(w)
+            };
+            let (lt, w) = inside(near).map(|w| (near, w)).or_else(|| (0..isl.corner.len()).find_map(|lt| inside(lt).map(|w| (lt, w))))?;
+            let tv = m.tris[isl.tris[lt]];
+            Some((lt, (0..3).fold([0.0; 3], |s, k| mesh::add(s, mesh::scale(m.pos[tv[k]], w[k]))), m.tri_normal[isl.tris[lt]]))
+        };
+        let l = isl.area3d.max(0.0).sqrt() * 0.26;
+        const N: usize = 14;
+        let side = |dir: f64| {
+            let (mut out, mut at) = (Vec::new(), lt0);
+            for k in 1..=N {
+                let Some((lt, q, n)) = place([p0[0], p0[1] + dir * l * k as f64 / N as f64], at) else { break };
+                at = lt;
+                out.push((q, n));
+            }
+            out
+        };
+        let (up, mut line) = (side(1.0), side(-1.0));
+        line.reverse();
+        let (_, q, n) = place(p0, lt0)?;
+        line.push((q, n));
+        line.extend(up);
+        (line.len() > 2).then_some(line)
+    }
+
+    /// Grain arrows of the pieces whose grain was set. They lie on the surface like the seams do:
+    /// the parts that face away or are behind the model are not drawn.
+    pub(super) fn draw_grain_arrows(&self, painter: &egui::Painter, rect: Rect) {
+        if !self.show_grain3d || !self.unfolded {
+            return;
+        }
+        let basis = self.cam.basis();
+        for (ii, line) in &self.grain_lines {
+            let selected = self.isl_sel.get(*ii).copied().unwrap_or(false);
+            let ink = if selected { C_SEL } else { Color32::from_rgb(0xf4, 0xf4, 0xf4) };
+            // a face seen from the side is as good as hidden
+            let seen: Vec<Option<Pos2>> = line
+                .iter()
+                .map(|&(q, n)| {
+                    let (o, d) = self.cam.ray_to(&basis, q);
+                    let faces = mesh::dot(mesh::norm(mesh::sub(o, q)), n) > 0.1 && mesh::dot(d, n) < 0.0;
+                    if faces && self.visible(&basis, q) { self.cam.project(&basis, rect, q).map(|s| s.0) } else { None }
+                })
+                .collect();
+            let mut strokes: Vec<[Pos2; 2]> = seen.windows(2).filter_map(|w| Some([w[0]?, w[1]?])).collect();
+            // the head follows the surface at the tip; it is as wide as the line there is long
+            let n = line.len();
+            if let (Some(tip), true) = (seen[n - 1], n > 4) {
+                let (q, nrm) = line[n - 1];
+                let back = mesh::sub(line[n - 4].0, q);
+                let side = mesh::scale(mesh::norm(mesh::cross(nrm, back)), mesh::len(back) * 0.6);
+                for s in [1.0, -1.0] {
+                    if let Some((p, _)) = self.cam.project(&basis, rect, mesh::add(q, mesh::add(back, mesh::scale(side, s)))) {
+                        strokes.push([tip, p]);
+                    }
+                }
+            }
+            for st in [Stroke::new(4.6, Color32::from_rgba_unmultiplied(0, 0, 0, 170)), Stroke::new(2.2, ink)] {
+                for s in &strokes {
+                    painter.line_segment(*s, st);
+                }
+            }
+            if let Some(p) = seen[0] {
+                painter.circle_filled(p, 3.0, ink);
+            }
+        }
+    }
+
+    /// Where a grain drag starts and ends once the center line pulls on it: on the line when both
+    /// are close to it, along it when only the start is and the drag goes nearly the same way.
+    pub(super) fn grain_snap(&self, rect: Rect, from: Pos2, to: Pos2, snap: bool) -> Option<(Pos2, Pos2)> {
+        let basis = self.cam.basis();
+        let scr = |q: mesh::V3| self.cam.project(&basis, rect, q).map(|s| s.0);
+        let (_, a, dir) = self.center_at(rect, from, GRAIN_NEAR).filter(|_| snap)?;
+        let a2 = scr(a)?;
+        if let Some((_, b, _)) = self.center_at(rect, to, GRAIN_NEAR) {
+            let b2 = scr(b)?;
+            return (a2.distance(b2) > 4.0).then_some((a2, b2));
+        }
+        let ahead = scr(mesh::add(a, mesh::scale(dir, self.surf.diag * 0.02)))? - a2;
+        let d = to - from;
+        if ahead.length() < 0.5 || d.length() < 4.0 {
+            return None;
+        }
+        let u = ahead.normalized();
+        let k = d.dot(u);
+        (k.abs() > d.length() * 15f32.to_radians().cos()).then(|| (a2, a2 + u * k))
     }
 
     /// Direction on the surface of triangle t that runs along the fabric grain (pattern +Y).
-    fn grain_dir(&self, t: usize) -> Option<[f64; 3]> {
+    pub(super) fn grain_dir(&self, t: usize) -> Option<[f64; 3]> {
         let (ii, lt) = *self.tri_island.get(t)?;
-        let isl = self.islands.get(ii)?;
-        let c = isl.corner.get(lt)?;
-        let w = [isl.world_uv(c[0]), isl.world_uv(c[1]), isl.world_uv(c[2])];
-        let e1 = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
-        let e2 = [w[2][0] - w[0][0], w[2][1] - w[0][1]];
-        let det = e1[0] * e2[1] - e1[1] * e2[0];
-        if det.abs() < 1e-12 {
+        self.islands.get(ii)?.up_on(&self.mesh, lt)
+    }
+
+    /// Grain tool: the 3D drag on a piece, as a direction on the model's surface.
+    /// Returns (piece, direction); only that piece takes it.
+    pub(super) fn grain_from_drag(&self, proj: &Proj, t: usize, from: Pos2, to: Pos2) -> Option<(usize, mesh::V3)> {
+        let (ii, _) = *self.tri_island.get(t)?;
+        if ii >= self.islands.len() {
             return None;
         }
-        let (a, b) = (-e2[0] / det, e1[0] / det);
+        let tv = self.mesh.tris[t];
+        let (a, b, cc) = (proj[tv[0]]?.0, proj[tv[1]]?.0, proj[tv[2]]?.0);
+        let (e1, e2) = (b - a, cc - a);
+        let det = e1.x * e2.y - e1.y * e2.x;
+        if det.abs() < 1e-6 {
+            return None;
+        }
+        let d = to - from;
+        // screen drag = al e1 + be e2  ->  same mix of the triangle's 3D edges
+        let al = ((d.x * e2.y - d.y * e2.x) / det) as f64;
+        let be = ((e1.x * d.y - e1.y * d.x) / det) as f64;
         let m = &self.mesh;
-        let tv = m.tris[t];
         let p0 = m.pos[tv[0]];
-        let d3 = mesh::add(mesh::scale(mesh::sub(m.pos[tv[1]], p0), a), mesh::scale(mesh::sub(m.pos[tv[2]], p0), b));
-        if mesh::len(d3) < 1e-12 {
+        let g = mesh::add(mesh::scale(mesh::sub(m.pos[tv[1]], p0), al), mesh::scale(mesh::sub(m.pos[tv[2]], p0), be));
+        if mesh::len(g) < 1e-12 {
             return None;
         }
-        Some(mesh::norm(d3))
-    }
-
-    /// A small arrow printed flat on face p, like a grain mark on the cloth.
-    #[allow(clippy::too_many_arguments)]
-    fn face_arrow(&self, out: &mut egui::Mesh, basis: &view3d::Basis, rect: Rect, t: usize, p: usize, area: f64, face_col: Color32) {
-        let m = &self.mesh;
-        let Some(d) = self.grain_dir(t) else { return };
-        let poly = &m.polys[p];
-        let mut c = [0.0; 3];
-        for &v in poly {
-            c = mesh::add(c, m.pos[v]);
-        }
-        let c = mesh::scale(c, 1.0 / poly.len() as f64);
-        let n = m.tri_normal[t];
-        let side = mesh::norm(mesh::cross(n, d));
-        let l = area.sqrt() * 0.3;
-        let lift = mesh::scale(n, l * 0.01);
-        let at = |k: f64, s: f64| mesh::add(mesh::add(c, lift), mesh::add(mesh::scale(d, k * l), mesh::scale(side, s * l)));
-        let pts = [at(-1.0, 0.0), at(1.0, 0.0), at(0.45, 0.4), at(0.45, -0.4)];
-        let mut sp = [Pos2::ZERO; 4];
-        for (k, q) in pts.iter().enumerate() {
-            match self.cam.project(basis, rect, *q) {
-                Some((s, _)) => sp[k] = s,
-                None => return,
-            }
-        }
-        if (sp[1] - sp[0]).length() < 6.0 {
-            return;
-        }
-        let col = shade(face_col, 0.55);
-        push_line(out, sp[0], sp[1], 1.3, col);
-        push_line(out, sp[1], sp[2], 1.3, col);
-        push_line(out, sp[1], sp[3], 1.3, col);
-    }
-
-    fn draw_path_preview(&self, painter: &egui::Painter, proj: &Proj, front: &[bool]) {
-        let Some((_, _, path)) = &self.path_preview else { return };
-        let m = &self.mesh;
-        // with the Seam tool, a path along seams already cut will remove them: shown in white
-        let removes = self.tool == Tool::SeamBrush && path.iter().all(|&e| self.seams[e] || !m.edge_real[e]);
-        let col = if removes { Color32::from_gray(245) } else { self.path_color };
-        let mut out = egui::Mesh::default();
-        let mut edges = path.clone();
-        if self.sym_on {
-            edges.extend(path.iter().filter_map(|&e| self.mirror_edge(e)));
-        }
-        for &e in &edges {
-            if !m.edge_tris[e].iter().any(|&t| front[t]) {
-                continue;
-            }
-            let [a, b] = m.edges[e];
-            if let (Some(pa), Some(pb)) = (proj[a], proj[b]) {
-                push_line(&mut out, pa.0, pb.0, 4.0, Color32::from_rgba_unmultiplied(0, 0, 0, 120));
-                push_line(&mut out, pa.0, pb.0, 2.2, col);
-            }
-        }
-        painter.add(Shape::mesh(out));
+        Some((ii, mesh::norm(g)))
     }
 
     fn draw_letters3d(&self, painter: &egui::Painter, proj: &Proj, front: &[bool]) {
@@ -703,6 +853,9 @@ impl App {
                 continue;
             }
             let e = c.edges[c.edges.len() / 2];
+            if !self.show_seams && !self.cs.seam_tags().any(|x| x == (e, Tag::Marking)) {
+                continue;
+            }
             if !m.edge_tris[e].iter().any(|&t| front[t]) {
                 continue;
             }
@@ -838,6 +991,8 @@ impl App {
                 let mmb_like = mmb_down || (self.emulate_mmb && mods.alt && lmb_down);
                 self.drag2 = if mmb_like {
                     Drag2::Pan
+                } else if lmb_down && self.tool == Tool::Point {
+                    Drag2::Pan
                 } else if lmb_down {
                     match self.any_piece_at(rect, origin) {
                         Some((i, copy)) => {
@@ -934,7 +1089,9 @@ impl App {
                 }
             }
             if resp.clicked_by(egui::PointerButton::Primary) {
-                if let Some(p) = pointer {
+                if let Some(p) = pointer.filter(|_| self.tool == Tool::Point) {
+                    self.probe_set = self.probe_2d(rect, p);
+                } else if let Some(p) = pointer {
                     match self.any_piece_at(rect, p).map(|h| h.0) {
                         Some(i) => {
                             if mods.shift {
@@ -969,7 +1126,16 @@ impl App {
             self.hover_piece = pointer.and_then(|p| self.any_piece_at(rect, p)).map(|h| h.0);
         }
 
+        if self.tool == Tool::Point && hovered {
+            let q = pointer.and_then(|p| self.probe_2d(rect, p));
+            if q != self.probe {
+                // the 3D view is painted before this one
+                self.probe = q;
+                ui.ctx().request_repaint();
+            }
+        }
         self.draw_pattern(&painter, rect);
+        self.paint_probe_2d(&painter, rect);
         if let Drag2::Box(o) = self.drag2 {
             if let Some(p) = pointer {
                 painter.rect_stroke(Rect::from_two_pos(o, p), 0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
@@ -1053,7 +1219,10 @@ impl App {
                     for &i in &ids {
                         // a hand rotation fixes the piece direction
                         self.islands[i].dir = Some(self.islands[i].angle.to_degrees().rem_euclid(360.0));
+                        self.grain_follows(i);
                     }
+                    self.after_islands_changed();
+                    self.mirror_grain(&ids);
                     ids
                 }
                 None => Vec::new(),
@@ -1091,7 +1260,7 @@ impl App {
                     // which seam each boundary segment belongs to
                     let side: Vec<Option<usize>> = (0..n)
                         .map(|k| {
-                            let (a, b) = (isl.vert_global[lp[k]], isl.vert_global[lp[(k + 1) % n]]);
+                            let (&a, &b) = (isl.vert_global.get(lp[k])?, isl.vert_global.get(lp[(k + 1) % n])?);
                             self.mesh.edge_id(a, b).and_then(|e| chain_of.get(&e).copied())
                         })
                         .collect();
@@ -1310,6 +1479,9 @@ impl App {
             );
         }
 
+        // sides that are markings or relief seams keep their colour on the flat pieces
+        let mut tagged: HashMap<usize, Color32> = HashMap::new();
+        tagged.extend(self.cs.seam_tags().filter(|x| x.1 != Tag::Plain).map(|(e, t)| (e, super::curves::tag_color(t))));
         let copies = pattern::copies(&self.islands, &self.fabrics);
         let all: Vec<(usize, &Island, bool)> = self.islands.iter().enumerate().map(|(i, s)| (i, s, false)).chain(copies.iter().map(|(i, c)| (*i, c, true))).collect();
         let mut fill = egui::Mesh::default();
@@ -1320,8 +1492,9 @@ impl App {
             let pts: Vec<Pos2> = (0..isl.uv.len()).map(|i| self.uv_to_screen(rect, isl.world_uv(i))).collect();
             let base = piece_color_of(ii, isl);
             for (lt, c) in isl.corner.iter().enumerate() {
+                let region = isl.tris.get(lt).and_then(|&t| self.cs.region.get(self.mesh.tri_poly[t])).copied().flatten().map(|c| Color32::from_rgb(c[0], c[1], c[2]));
                 let col = match self.shade2 {
-                    Shade2::Pieces => shade(base, if selected { 1.05 } else if hover { 0.92 } else { 0.8 }),
+                    Shade2::Pieces => shade(region.unwrap_or(base), if selected { 1.05 } else if hover { 0.92 } else { 0.8 }),
                     Shade2::Stretch => shade(rgb(unfold::stretch_color(isl.stretch[lt])), 0.95),
                 };
                 let i0 = fill.vertices.len() as u32;
@@ -1332,7 +1505,8 @@ impl App {
             }
             if self.show_wire2d {
                 for (lt, c) in isl.corner.iter().enumerate() {
-                    let tv = self.mesh.tris[isl.tris[lt]];
+                    let Some(&t) = isl.tris.get(lt) else { break };
+                    let tv = self.mesh.tris[t];
                     for k in 0..3 {
                         let e = self.mesh.edge_id(tv[k], tv[(k + 1) % 3]).unwrap();
                         if self.mesh.edge_real[e] {
@@ -1341,11 +1515,12 @@ impl App {
                     }
                 }
             }
+            let hot: &[usize] = self.hover_curve.or(self.sel_curve).and_then(|c| self.cs.curve_edges.get(c)).map(|v| v.as_slice()).unwrap_or(&[]);
             for &(a, b, e) in &isl.bedges {
-                let (w, c) = if self.sel.get(e).copied().unwrap_or(false) {
-                    (3.0, C_SEL)
-                } else if Some(e) == self.hover_edge {
+                let (w, c) = if hot.contains(&e) {
                     (3.0, Color32::WHITE)
+                } else if let Some(&c) = tagged.get(&e) {
+                    (2.2, c)
                 } else if selected {
                     (2.0, C_SEL)
                 } else {
@@ -1356,10 +1531,41 @@ impl App {
         }
         painter.add(Shape::mesh(fill));
         painter.add(Shape::mesh(lines));
+        // where a piece covers itself: red, with a warning
+        for &(ii, isl, _) in &all {
+            let Some(parts) = self.crossed.get(ii).filter(|c| !c.is_empty()) else { continue };
+            let mut red = egui::Mesh::default();
+            let (mut mid, mut n) = (Vec2::ZERO, 0.0);
+            for p in parts {
+                let i0 = red.vertices.len() as u32;
+                for &q in p {
+                    let s = self.uv_to_screen(rect, isl.world(q));
+                    red.colored_vertex(s, Color32::from_rgb(0xe0, 0x18, 0x18));
+                    mid += s.to_vec2();
+                    n += 1.0;
+                }
+                for k in 1..p.len() as u32 - 1 {
+                    red.add_triangle(i0, i0 + k, i0 + k + 1);
+                }
+            }
+            painter.add(Shape::mesh(red));
+            let c = (mid / n).to_pos2();
+            painter.circle_stroke(c, 13.0, Stroke::new(4.0, Color32::from_black_alpha(140)));
+            painter.circle_stroke(c, 13.0, Stroke::new(2.0, C_WARN));
+            let g = painter.layout_no_wrap("⚠ crosses over itself".into(), FontId::proportional(12.0), Color32::WHITE);
+            let r = Align2::LEFT_CENTER.anchor_size(c + Vec2::new(18.0, 0.0), g.size()).expand2(Vec2::new(5.0, 2.0));
+            painter.rect_filled(r, 3, Color32::from_rgb(0xb0, 0x20, 0x20));
+            painter.galley(r.min + Vec2::new(5.0, 2.0), g, Color32::WHITE);
+        }
+        // markings drawn on the model, on the flat pieces (and their paper copies)
+        let ms = Stroke::new(1.8, Color32::from_rgb(0x0c, 0x7a, 0x8a));
+        for (_, a, b) in self.markings.iter().chain(self.copy_markings(&copies).iter()) {
+            painter.line_segment([self.uv_to_screen(rect, *a), self.uv_to_screen(rect, *b)], ms);
+        }
         // cut lines; red where they touch another piece or leave the fabric
         for &(ii, isl, copy) in &all {
             let bad = if copy { self.copy_bad.contains(&ii) } else { self.overlaps.iter().any(|&(a, b)| a == ii || b == ii) || self.outside.contains(&ii) };
-            if !(self.show_allowance && pattern::allow_of(isl, f) > 0.0) && !bad {
+            if !(self.show_allowance && pattern::has_allow(isl, f)) && !bad {
                 continue;
             }
             for lp in pattern::cut_loops(isl, f) {
@@ -1384,10 +1590,13 @@ impl App {
             let a = self.uv_to_screen(rect, [c[0] - gdir[0] * h, c[1] - gdir[1] * h]);
             let b = self.uv_to_screen(rect, [c[0] + gdir[0] * h, c[1] + gdir[1] * h]);
             let gs = Stroke::new(1.3, Color32::from_rgb(40, 70, 150));
-            painter.line_segment([a, b], gs);
+            let grain = self.islands[ii].grain && !crate::scan::shows_up(&self.islands[ii]);
+            if grain {
+                painter.line_segment([a, b], gs);
+            }
             let along = (b - a).normalized();
             let side = Vec2::new(-along.y, along.x);
-            for (tip, d) in [(b, -along), (a, along)] {
+            for (tip, d) in [(b, -along), (a, along)].into_iter().filter(|_| grain) {
                 painter.line_segment([tip, tip + d * 7.0 + side * 4.0], gs);
                 painter.line_segment([tip, tip + d * 7.0 - side * 4.0], gs);
             }
@@ -1399,6 +1608,10 @@ impl App {
             }
             let ink = Color32::from_rgb(0x14, 0x14, 0x14);
             painter.text(cs + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(fs), ink);
+            if self.islands[ii].pin && !copy {
+                painter.circle_filled(cs - Vec2::new(8.0, 0.0), 10.0, Color32::from_black_alpha(150));
+                paint_pin(painter, cs - Vec2::new(8.0, 0.0), 1.0, Color32::from_rgb(0xff, 0xe0, 0x40));
+            }
             // small second line: the piece's colour (fabric), and a mark when it is mirrored
             let mut sub = self.fabrics.get(isl.fabric).map(|f| f.name.clone()).unwrap_or_default();
             if isl.mirror {
@@ -1416,7 +1629,7 @@ impl App {
                 let p = [mk.pos[0] + mk.normal[0] * 1.6, mk.pos[1] + mk.normal[1] * 1.6];
                 painter.text(self.uv_to_screen(rect, p), Align2::CENTER_CENTER, &mk.label, FontId::proportional(fs), Color32::from_rgb(0xa0, 0x18, 0x08));
                 let a = self.uv_to_screen(rect, mk.pos);
-                let d = self.islands.get(mk.island).map(|i| pattern::allow_of(i, f)).unwrap_or(f.allowance).max(0.5);
+                let d = pattern::mark_allow(&self.islands, f, mk).max(0.5);
                 let o = self.uv_to_screen(rect, [mk.pos[0] - mk.normal[0] * d, mk.pos[1] - mk.normal[1] * d]);
                 painter.line_segment([a, o], Stroke::new(1.5, Color32::from_gray(230)));
             }
@@ -1448,7 +1661,7 @@ impl App {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                if self.mesh.polys.is_empty() { "No model yet\nFile ▸ Open a model or project, or drop a file on the window" } else { "No pattern yet\nCut seams in the 3D view, then press U ▸ Unwrap" },
+                if self.mesh.polys.is_empty() { "No model yet\nFile ▸ Open a model or project, or drop a file on the window\nCapture ▸ From photos: bring in paper patterns you photographed" } else { if self.shut > 0 { "No flat pattern yet: this model is closed all around\nDraw a first line on it (K) and the pattern appears here" } else { "No pattern yet\nPress U to unwrap" } },
                 FontId::proportional(15.0),
                 Color32::from_gray(160),
             );
@@ -1498,45 +1711,53 @@ impl App {
                             if item(ui, "Mirror selected pieces") {
                                 self.mirror_selected();
                             }
-                            ui.separator();
-                            if item(ui, "Mark seam") {
-                                self.mark_selected(true);
+                            let ids = self.piece_targets();
+                            let pinned = !ids.is_empty() && ids.iter().all(|&i| self.islands[i].pin);
+                            if item(ui, if pinned { "Unpin selected pieces" } else { "Pin selected pieces (packing skips them)" }) {
+                                self.set_pin(&ids, !pinned);
                             }
-                            if item(ui, "Clear seam") {
-                                self.mark_selected(false);
-                            }
-                        }
-                        PopupKind::Seam => {
-                            ui.label(egui::RichText::new("Model").strong());
-                            ui.separator();
-                            if item(ui, "Mark seam") {
-                                self.mark_selected(true);
-                            }
-                            if item(ui, "Clear seam") {
-                                self.mark_selected(false);
-                            }
-                            if item(ui, "Select loop of active edge") {
-                                if let Some(e) = self.active_edge {
-                                    for x in self.edge_loop(e) {
-                                        self.sel[x] = true;
-                                    }
+                            if self.selected_pieces().iter().any(|&i| self.islands[i].scan.is_some()) {
+                                ui.separator();
+                                if item(ui, "Copy photo piece") {
+                                    self.copy_scans(false);
+                                }
+                                if item(ui, "Copy photo piece mirrored") {
+                                    self.copy_scans(true);
+                                }
+                                if item(ui, "Remove photo piece    Del") {
+                                    self.remove_scans();
                                 }
                             }
-                            if item(ui, "Auto seams by angle") {
-                                self.auto_seams();
+                        }
+                        PopupKind::Model => {
+                            ui.label(egui::RichText::new("Model").strong());
+                            ui.separator();
+                            for (label, m) in [("Draw a seam    K", DrawMode::Draw), ("Draw a straight seam", DrawMode::Straight), ("Cut all the way around", DrawMode::Around)] {
+                                if item(ui, label) {
+                                    self.draw_mode = m;
+                                    self.set_tool(Tool::Seam);
+                                }
                             }
-                            if item(ui, "Copy seams to the mirrored side") {
+                            if item(ui, "Suggest seams along sharp edges") {
+                                self.suggest_seams();
+                            }
+                            if item(ui, "Copy seams to the other side") {
                                 self.mirror_all_seams();
                             }
                             ui.separator();
                             if item(ui, "Rename piece    F2") {
                                 self.start_rename();
                             }
-                            if item(ui, "Unwrap") {
+                            if item(ui, "Unwrap    U") {
                                 self.unwrap_all(true);
                             }
-                            if item(ui, "Clear all seams") {
+                            if item(ui, "Remove all seams") {
                                 self.clear_all_seams();
+                            }
+                        }
+                        PopupKind::Curve { ci, k, leg, f, cross } => {
+                            if self.curve_menu(ui, ci, k, (leg, f), cross) {
+                                close = true;
                             }
                         }
                     }
@@ -1568,28 +1789,34 @@ impl App {
         }
         let img = shot.image.lock().unwrap().take();
         if let Some(img) = img {
-            let [w, h] = img.resolution();
-            let mut buf = Vec::with_capacity(w * h * 4);
-            for p in img.pixels() {
-                buf.extend_from_slice(&[p.r(), p.g(), p.b(), 255]);
-            }
-            if let Some(dir) = shot.path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            match image::RgbaImage::from_raw(w as u32, h as u32, buf) {
-                Some(im) => {
-                    if let Err(e) = im.save(&shot.path) {
-                        eprintln!("screenshot save failed: {e}");
-                    }
-                }
-                None => eprintln!("screenshot buffer size mismatch"),
-            }
+            save_image(&img, &shot.path);
             shot.done = true;
+            self.quit_ok = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if shot.frames > 1200 {
             eprintln!("screenshot never arrived");
             shot.done = true;
+            self.quit_ok = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+}
+
+pub(super) fn save_image(img: &egui::ColorImage, path: &std::path::Path) {
+    let [w, h] = img.resolution();
+    let mut buf = Vec::with_capacity(w * h * 4);
+    for p in img.pixels() {
+        buf.extend_from_slice(&[p.r(), p.g(), p.b(), 255]);
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match image::RgbaImage::from_raw(w as u32, h as u32, buf) {
+        Some(im) => {
+            if let Err(e) = im.save(path) {
+                eprintln!("screenshot save failed: {e}");
+            }
+        }
+        None => eprintln!("screenshot buffer size mismatch"),
     }
 }
