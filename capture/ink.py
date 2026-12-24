@@ -201,12 +201,18 @@ def strokes(mark):
         out.extend([np.array([b,b+l*(u+k*v)]) for k in (-.46,.46)])
     return out
 
+def same(a,b):
+    """Two readings of one mark on the paper."""
+    (p,q),(r,s)=a['points'],b['points']
+    ends=min(max(math.dist(p,r),math.dist(q,s)),max(math.dist(p,s),math.dist(q,r)))
+    return a['kind']==b['kind'] and (math.dist(p,r)<4 or math.dist(q,s)<4 or ends<8)
+
 def for_export(shapes):
+    """Every mark goes along, also the ones the app found and nobody looked at yet."""
     out=[]
     for s in shapes:
-        item=dict(s)
-        item['marks']=[m for m in s.get('marks',[]) if m['accepted']]
-        if not item['marks']:item.pop('marks')
+        item={k:v for k,v in s.items() if k!='checked'}
+        if not item.get('marks'):item.pop('marks',None)
         out.append(item)
     return out
 

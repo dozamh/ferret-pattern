@@ -5,6 +5,7 @@ mod cut;
 mod scan;
 mod solve;
 mod drawn;
+mod fit;
 mod io;
 mod mesh;
 mod nest;

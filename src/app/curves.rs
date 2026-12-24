@@ -31,7 +31,7 @@ pub(super) struct Edit {
 
 /// A point of a curve that lies on another curve and stays on it when that one changes.
 #[derive(Clone, Copy)]
-struct Join {
+pub(super) struct Join {
     curve: usize,
     /// control point
     k: usize,
@@ -241,6 +241,11 @@ impl App {
     /// The uncut model changed (subdivided): move the curves onto it and cut it again.
     pub(super) fn rebase(&mut self, base: Arc<Mesh>, map: &[usize]) {
         let old = self.surf.clone();
+        if let Some(f) = self.fit.as_mut() {
+            // the polygons before the garment from Ferret Fit are more or fewer now
+            let n = map.iter().filter(|&&p| p < f.other).count();
+            Arc::make_mut(f).other = n;
+        }
         self.set_base(base);
         let s = self.surf.clone();
         let mv = |c: &mut Curve| {
@@ -273,7 +278,7 @@ impl App {
         self.surf.diag * 1e-3
     }
 
-    fn joins(&self) -> Vec<Join> {
+    pub(super) fn joins(&self) -> Vec<Join> {
         let paths: Vec<_> = self.cs.curves.iter().map(|c| self.path(c)).collect();
         Self::joins_with(&self.surf, &self.cs.curves, &paths)
     }
@@ -353,6 +358,18 @@ impl App {
             }
             front = next;
         }
+    }
+
+    /// The lines are on another version of the model: ends that lay on a line lie on it again.
+    /// `now`: the number each line has now, `moved`: the lines (new numbers) to put right.
+    pub(super) fn put_on_hosts(&mut self, joins: &[Join], now: &[Option<usize>], moved: &[bool]) {
+        let there = |j: &Join| {
+            let (curve, host) = (now[j.curve].filter(|&c| moved[c])?, now[j.host]?);
+            let pos = self.surf.pt(self.cs.curves[curve].pts.get(j.k)?);
+            Some(Join { curve, host, k: j.k, at: (usize::MAX - 1, 0.0), pos })
+        };
+        let joins: Vec<Join> = joins.iter().filter_map(there).collect();
+        self.follow(&joins, &(0..self.cs.curves.len()).collect::<Vec<_>>(), None);
     }
 
     /// The same after points were added or removed: ends go to the nearest place of the new line.

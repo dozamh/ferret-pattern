@@ -2,155 +2,223 @@
 //! private folder. Capture leaves the pieces there, this side takes them into the 2D view.
 
 use super::*;
-use crate::scan;
-use std::path::{Path, PathBuf};
+use crate::scan::{self, Photo};
+use super::link::{self, Link};
+use std::path::Path;
 
-pub(super) struct Link {
-    child: std::process::Child,
-    dir: PathBuf,
+/// The same outline, but for the rounding on its way here.
+fn same_shape(a: &Island, b: &Island) -> bool {
+    a.uv.len() == b.uv.len() && a.uv.iter().zip(&b.uv).all(|(p, q)| close(*p, *q))
 }
 
-/// Where Ferret Capture is: beside the app, or in the project's capture folder.
-fn program() -> Option<PathBuf> {
-    let exe = "Ferret Capture/FerretCapture.exe";
-    let mut places: Vec<PathBuf> = std::env::var_os("FERRET_CAPTURE").map(PathBuf::from).into_iter().collect();
-    if let Ok(me) = std::env::current_exe() {
-        for d in me.ancestors().skip(1) {
-            places.push(d.join(exe));
-            places.push(d.join("capture").join(exe));
-        }
-    }
-    places.into_iter().find(|p| p.is_file())
+fn same_marks(a: &Island, b: &Island) -> bool {
+    let of = |i: &Island| i.scan.as_ref().map(|s| s.marks.clone()).unwrap_or_default();
+    let (a, b) = (of(a), of(b));
+    a.len() == b.len() && a.iter().zip(&b).all(|(m, n)| m.arrow == n.arrow && m.label == n.label && close(m.a, n.a) && close(m.b, n.b))
 }
 
-/// Windows only lets the program in front hand the front to another one.
-#[cfg(windows)]
-fn allow_front(pid: u32) {
-    #[link(name = "user32")]
-    extern "system" {
-        fn AllowSetForegroundWindow(pid: u32) -> i32;
-    }
-    unsafe {
-        AllowSetForegroundWindow(pid);
-    }
+fn close(p: V2, q: V2) -> bool {
+    (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6
 }
-#[cfg(not(windows))]
-fn allow_front(_: u32) {}
+
+pub(super) const NAME: &str = "Ferret Capture";
+
+/// "1 piece", "3 pieces"
+fn n_of(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+fn notes(photos: &[Arc<Photo>]) -> Vec<(String, String)> {
+    photos.iter().map(|p| (p.uid.clone(), p.entry.clone())).collect()
+}
 
 impl App {
-    /// Open the Capture window, or bring it to the front.
-    pub(super) fn open_capture(&mut self) {
-        if let Some(l) = self.capture.as_mut() {
-            if matches!(l.child.try_wait(), Ok(None)) {
-                allow_front(l.child.id());
-                let _ = std::fs::write(l.dir.join("show"), b"");
-                self.message = "Ferret Capture is already open".into();
-                return;
+    pub(super) fn capture_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("From photos…").on_hover_text("Opens Ferret Capture in its own window: photograph paper pieces, check their outlines and marks, and send them to the 2D view").clicked() {
+            ui.close();
+            self.open_capture(None);
+        }
+        if self.can_change_photos() {
+            let n = self.used_photos().count();
+            let text = if n == 1 { "Change the photo…".to_string() } else { format!("Change the {n} photos…") };
+            if ui.button(text).on_hover_text("Opens the photos of the pieces in this project again in Ferret Capture, with their outlines and marks. Send them from there when they are changed: your work on the pieces here is kept").clicked() {
+                ui.close();
+                self.change_photos();
             }
         }
-        let Some(exe) = program() else {
+        ui.label(egui::RichText::new("Photographed pieces come in at their real size,\nwith their arrows and marks, without a 3D model").small().weak());
+    }
+
+    /// The photos that pieces in the project come from.
+    pub(super) fn used_photos(&self) -> impl Iterator<Item = &Arc<Photo>> {
+        self.photos.iter().filter(|p| self.islands.iter().any(|i| i.scan.as_ref().is_some_and(|s| s.photo == p.uid)))
+    }
+
+    pub(super) fn can_change_photos(&self) -> bool {
+        self.used_photos().next().is_some()
+    }
+
+    /// Open the photos of this project in Capture again, at the picked piece.
+    pub(super) fn change_photos(&mut self) {
+        let sel = self.selected_pieces();
+        // (all of them are picked when they just came: that says nothing)
+        let pick = if let [i] = sel[..] { self.islands[i].scan.as_ref().map(|s| s.id.clone()) } else { None };
+        self.open_capture(Some(pick.unwrap_or_default()));
+    }
+
+    /// Open the Capture window or bring it to the front; `change`: with the photos of this project,
+    /// and the outline to show there first.
+    pub(super) fn open_capture(&mut self, change: Option<String>) {
+        let photos: Vec<Arc<Photo>> = if change.is_some() { self.used_photos().cloned().collect() } else { Vec::new() };
+        let pick = change.as_deref().unwrap_or("");
+        let give = |dir: &Path, photos: &[Arc<Photo>]| -> std::io::Result<()> {
+            for p in photos {
+                let to = dir.join(format!("photo-{}.img", p.uid));
+                if !to.exists() {
+                    std::fs::write(&to, &*p.image)?;
+                }
+            }
+            link::hand(dir, "open.json", &scan::write_open(photos, pick))
+        };
+        if let Some(l) = self.capture.as_mut().and_then(|l| l.running().then_some(l)) {
+            // (when they are what that window had last, the changes made there since stay)
+            let has = notes(&photos);
+            let known = has.iter().all(|h| self.capture_has.contains(h));
+            if change.is_some() {
+                if let Err(e) = give(&l.dir, if known { &[] } else { &photos }) {
+                    self.message = format!("Could not reach Ferret Capture: {e}");
+                    return;
+                }
+                if !known {
+                    self.capture_has = has;
+                }
+            }
+            l.show();
+            self.message = "Ferret Capture is already open".into();
+            return;
+        }
+        let Some(exe) = link::program("FERRET_CAPTURE", "capture", "Ferret Capture/FerretCapture.exe") else {
             self.message = "Ferret Capture was not found: put its folder (Ferret Capture) beside this program, or build it with capture/build.ps1".into();
             return;
         };
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("ferret-pattern-{}-{stamp}", std::process::id()));
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.message = format!("Could not open Ferret Capture: {e}");
-            return;
-        }
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("--ferret").arg(&dir);
-        // it closes when this program is gone, however that happened
-        cmd.arg("--parent").arg(std::process::id().to_string());
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        // --capture-photo file: start with a photo (to check the hand-over without a mouse)
-        let args: Vec<String> = std::env::args().collect();
-        if let Some(p) = args.iter().position(|a| a == "--capture-photo").and_then(|i| args.get(i + 1)) {
-            cmd.arg("--auto-send").arg(p);
-            // and change something there after sending, to check the question when closing
-            if args.iter().any(|a| a == "--capture-edit") {
-                cmd.arg("--auto-edit");
+        let l = Link::start(NAME, &exe, |cmd, dir| {
+            // --capture-args "--auto-send photo.jpg": to check the hand-over without a mouse
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(a) = args.iter().position(|a| a == "--capture-args").and_then(|i| args.get(i + 1)) {
+                cmd.args(a.split_whitespace());
             }
-        }
-        match cmd.spawn() {
-            Ok(child) => {
-                self.capture = Some(Link { child, dir });
-                self.message = "Ferret Capture is opening: check the outlines and marks there, then press Send to Ferret Pattern".into();
+            if photos.is_empty() { Ok(()) } else { give(dir, &photos) }
+        });
+        match l {
+            Ok(l) => {
+                self.capture = Some(l);
+                self.capture_has = notes(&photos);
+                self.message = if photos.is_empty() {
+                    "Ferret Capture is opening: check the outlines and marks there, then press Send to Ferret Pattern".into()
+                } else {
+                    "Ferret Capture is opening with the photos of this project: change them there and send them again".into()
+                };
             }
             Err(e) => self.message = format!("Could not open Ferret Capture: {e}"),
-        }
-    }
-
-    pub(super) fn capture_open(&mut self) -> bool {
-        self.capture.is_some()
-    }
-
-    /// Capture asks about its own unsaved work, then closes.
-    pub(super) fn ask_capture_to_close(&mut self) {
-        if let Some(l) = &self.capture {
-            allow_front(l.child.id());
-            let _ = std::fs::remove_file(l.dir.join("stay"));
-            let _ = std::fs::write(l.dir.join("quit"), b"");
-        }
-    }
-
-    /// The person chose to go on working in Capture.
-    pub(super) fn capture_stays(&mut self) -> bool {
-        self.capture.as_ref().is_some_and(|l| std::fs::remove_file(l.dir.join("stay")).is_ok())
-    }
-
-    /// This window stays open after all.
-    pub(super) fn never_mind_capture(&mut self) {
-        if let Some(l) = &self.capture {
-            let _ = std::fs::remove_file(l.dir.join("quit"));
         }
     }
 
     /// Take in what Capture sent since the last look.
     pub(super) fn poll_capture(&mut self, ctx: &egui::Context) {
         let Some(l) = self.capture.as_mut() else { return };
-        let done = !matches!(l.child.try_wait(), Ok(None));
+        let done = !l.running();
+        if l.kept() {
+            self.capture_has.clear();
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
-        // not in the middle of a drag
-        if ctx.input(|i| i.pointer.any_down()) || self.edit.is_some() || (self.modal.is_some() && self.quitting.is_none()) {
+        if !self.can_take(ctx) {
             return;
         }
-        let dir = l.dir.clone();
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
-        files.sort();
-        for f in files {
-            let text = std::fs::read_to_string(&f);
-            // taking the file away tells Capture that it arrived
-            if std::fs::remove_file(&f).is_err() {
-                return;
+        let Some(l) = &self.capture else { return };
+        let mut files = l.sent("json");
+        let Some(f) = files.pop() else {
+            if done {
+                self.capture.take().iter().for_each(|l| l.tidy());
             }
-            match text.map_err(|e| e.to_string()).and_then(|t| scan::read_capture(&t)) {
-                Ok(s) => self.take_scans(s),
-                Err(e) => self.message = format!("The pieces from Ferret Capture could not be read: {e}"),
+            return;
+        };
+        // only the newest version counts
+        files.iter().for_each(|f| drop(std::fs::remove_file(f)));
+        match std::fs::read_to_string(&f).map_err(|e| e.to_string()).and_then(|t| scan::read_capture(&t)) {
+            Ok(s) => {
+                let had = |uid: &str| self.photos.iter().find(|p| p.uid == uid).map(|p| p.image.clone());
+                let image = |uid: &str| had(uid).or_else(|| std::fs::read(l.dir.join(format!("photo-{uid}.img"))).ok().map(Arc::new));
+                let photos: Vec<Arc<Photo>> = s.entries.iter().filter_map(|(uid, entry)| Some(Arc::new(Photo::new(uid, entry, image(uid)?)))).collect();
+                self.capture_has = s.entries.clone();
+                self.take_scans(s, photos);
+            }
+            Err(e) => {
+                l.refuse(&e);
+                self.message = format!("The pieces from Ferret Capture could not be read: {e}");
             }
         }
-        if done {
-            // only the folder made above, and only when it is empty
-            for f in ["show", "quit", "stay"] {
-                let _ = std::fs::remove_file(dir.join(f));
-            }
-            let _ = std::fs::remove_dir(&dir);
-            self.capture = None;
-        }
+        // taking the file away tells Capture that it arrived
+        let _ = std::fs::remove_file(&f);
+        link::to_front(ctx);
     }
 
     /// A Capture JSON export opened as a file.
     pub(super) fn open_scan(&mut self, path: &Path, text: &str) {
         match scan::read_capture(text) {
-            Ok(s) => self.take_scans(s),
+            Ok(s) => self.take_scans(s, Vec::new()),
             Err(e) => self.message = format!("Could not open {}: {e}", path.file_name().unwrap_or_default().to_string_lossy()),
         }
     }
 
-    /// Put photo pieces on the fabric. Pieces sent before are updated where they lie; the ones
-    /// taken out in Capture go; the rest are new.
-    pub(super) fn take_scans(&mut self, sheet: scan::Sheet) {
+    /// Outlines that Capture has and that were removed here (photo, outline), while other pieces
+    /// of the same photo are still here.
+    fn removed_scans(&self) -> Vec<(Arc<Photo>, String)> {
+        let here = |id: &str| self.islands.iter().any(|i| i.scan.as_ref().is_some_and(|s| s.id == id));
+        self.used_photos().flat_map(|p| p.ids.iter().filter(|id| !here(id)).map(|id| (p.clone(), id.clone())).collect::<Vec<_>>()).collect()
+    }
+
+    /// Bring them back.
+    fn restore_scans(&mut self) {
+        let gone = self.removed_scans();
+        let mut new: Vec<Island> = Vec::new();
+        for (p, id) in &gone {
+            new.extend(p.pieces().into_iter().filter(|i| i.scan.as_ref().is_some_and(|s| s.id == *id)));
+        }
+        if new.is_empty() {
+            return;
+        }
         self.push_undo();
+        let n = new.len();
+        let cut = self.islands.iter().filter_map(|i| i.scan.as_ref()).all(|s| s.cut);
+        new.iter_mut().filter_map(|i| i.scan.as_mut()).for_each(|s| s.cut = cut);
+        self.add_scans(new, false);
+        self.message = format!("{} brought back · fabric needed {}", n_of(n, "piece"), self.fabric_size_text());
+    }
+
+    /// Lay new photo pieces on the fabric, next to what lies there.
+    fn add_scans(&mut self, new: Vec<Island>, first: bool) {
+        let start = self.islands.len();
+        self.islands.extend(new);
+        self.sync_fabrics();
+        let fresh: Vec<bool> = (0..self.islands.len()).map(|i| i >= start).collect();
+        if fresh.contains(&true) {
+            self.canvases = pattern::pack(&mut self.islands, &self.fabric, &mut self.fabrics, &self.canvases, if first { None } else { Some(&fresh) });
+            self.frame_uv_pending = true;
+        }
+        self.isl_sel = fresh;
+        self.hover_piece = None;
+        self.after_islands_changed();
+    }
+
+    /// Put photo pieces on the fabric. Pieces sent before are updated where they lie, with what
+    /// was changed on them here; the ones taken out in Capture go; the rest are new.
+    pub(super) fn take_scans(&mut self, sheet: scan::Sheet, photos: Vec<Arc<Photo>>) {
+        self.stop_pack();
+        self.push_undo();
+        self.sync_fabrics();
+        self.refresh_canvases();
+        // what was removed here stays away
+        let away: Vec<String> = self.removed_scans().into_iter().filter(|(p, _)| sheet.photos.contains(&p.uid)).map(|x| x.1).collect();
         let first = self.islands.is_empty();
         let mut new: Vec<Option<Island>> = sheet.pieces.into_iter().map(Some).collect();
         let mut used = vec![false; new.len()];
@@ -158,7 +226,7 @@ impl App {
         let mut moved = Vec::new();
         let mut out: Vec<Island> = Vec::new();
         for isl in std::mem::take(&mut self.islands) {
-            let Some(old) = isl.scan.clone().filter(|s| !s.id.is_empty() && sheet.photos.contains(&s.photo)) else {
+            let Some(old) = isl.scan.clone().filter(|s| !s.id.is_empty() && (sheet.photos.contains(&s.photo) || sheet.dropped.contains(&s.photo))) else {
                 out.push(isl);
                 continue;
             };
@@ -168,68 +236,73 @@ impl App {
             };
             used[i] = true;
             let mut n = new[i].clone().unwrap();
-            let same = n.uv == isl.uv && n.scan.as_ref().map(|s| &s.marks) == Some(&old.marks);
+            let same = same_shape(&n, &isl);
             // what was changed here stays; what was not follows Capture
             if isl.name != old.name {
                 n.name = isl.name.clone();
             }
             let flip = |d: Option<f64>| if isl.mirror { d.map(|d| (-d).rem_euclid(360.0)) } else { d };
+            let near = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                (Some(a), Some(b)) => ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs() < 1e-6,
+                _ => a.is_none() && b.is_none(),
+            };
             let sent = n.dir;
-            let follows = isl.dir == flip(old.dir) && sent != old.dir;
+            let follows = near(isl.dir, flip(old.dir)) && !near(sent, old.dir);
             n.mirror = isl.mirror;
             n.dir = if follows { flip(sent) } else { isl.dir };
-            n.angle = if follows { n.dir.unwrap_or(0.0).to_radians() } else { isl.angle };
+            n.angle = if follows { n.dir.map_or(isl.angle, f64::to_radians) } else { isl.angle };
             n.fabric = isl.fabric;
             n.grain = isl.grain;
+            n.color = isl.color;
+            n.pin = isl.pin;
             if let Some(s) = n.scan.as_mut() {
                 s.cut = old.cut;
             }
-            let (a, b) = isl.bbox_world();
-            let (c, d) = n.bbox_world();
-            n.offset = [(a[0] + b[0] - c[0] - d[0]) * 0.5, (a[1] + b[1] - c[1] - d[1]) * 0.5];
-            if same {
+            if same && !follows {
+                // the same piece to the last digit, so nothing moves
+                n.uv = isl.uv.clone();
+                n.corner = isl.corner.clone();
                 n.offset = isl.offset;
                 n.paper = isl.paper;
             } else {
-                changed += 1;
-                moved.push(out.len());
+                let (a, b) = isl.bbox_world();
+                let (c, d) = n.bbox_world();
+                n.offset = [(a[0] + b[0] - c[0] - d[0]) * 0.5, (a[1] + b[1] - c[1] - d[1]) * 0.5];
+                moved.extend((!n.pin).then_some(out.len()));
             }
+            changed += (!same || !same_marks(&n, &isl) || follows) as usize;
             out.push(n);
         }
-        let start = out.len();
-        for (i, n) in new.iter_mut().enumerate() {
-            if !used[i] {
-                out.extend(n.take());
+        let mut stay = 0;
+        let mut fresh: Vec<Island> = Vec::new();
+        for n in new.iter_mut().zip(&used).filter(|x| !x.1).filter_map(|x| x.0.take()) {
+            if n.scan.as_ref().is_some_and(|s| away.contains(&s.id)) {
+                stay += 1;
+            } else {
+                fresh.push(n);
             }
         }
-        let added = out.len() - start;
+        let (added, marks) = (fresh.len(), out.iter().chain(&fresh).filter_map(|i| i.scan.as_ref()).filter(|s| sheet.photos.contains(&s.photo)).flat_map(|s| &s.marks).fold([0, 0], |[a, t], m| if m.arrow { [a + 1, t] } else { [a, t + 1] }));
         self.islands = out;
+        self.photos.retain(|p| !sheet.photos.contains(&p.uid) && !sheet.dropped.contains(&p.uid));
+        self.photos.extend(photos);
         self.sync_fabrics();
-        let fresh: Vec<bool> = (0..self.islands.len()).map(|i| i >= start).collect();
-        if added > 0 {
-            self.canvases = pattern::pack(&mut self.islands, &self.fabric, &mut self.fabrics, &self.canvases, if first { None } else { Some(&fresh) });
-        }
-        for i in moved {
-            pattern::settle_piece(&mut self.islands, &self.fabric, &self.canvases, i);
-        }
-        self.isl_sel = fresh;
-        self.hover_piece = None;
-        self.after_islands_changed();
-        self.frame_uv_pending |= added > 0;
-        let n = |k: usize, w: &str| format!("{k} piece{} {w}", if k == 1 { "" } else { "s" });
+        self.refresh_canvases();
+        self.settle_pieces(moved);
+        self.add_scans(fresh, first);
         let mut what = Vec::new();
-        if added > 0 {
-            what.push(n(added, "added"));
-        }
-        if changed > 0 {
-            what.push(n(changed, "updated"));
-        }
-        if gone > 0 {
-            what.push(n(gone, "removed"));
+        for (n, w) in [(added, "added"), (changed, "updated"), (gone, "removed")] {
+            if n > 0 {
+                what.push(format!("{} {w}", n_of(n, "piece")));
+            }
         }
         if what.is_empty() {
             what.push("nothing changed".into());
         }
+        if stay > 0 {
+            what.push(format!("{} you removed here {} away", stay, if stay == 1 { "stays" } else { "stay" }));
+        }
+        what.push(format!("with {} and {}", n_of(marks[0], "arrow"), n_of(marks[1], "tick")));
         self.message = format!("From photos: {} · fabric needed {}", what.join(" · "), self.fabric_size_text());
     }
 
@@ -319,6 +392,15 @@ impl App {
                 }
             });
         });
+        ui.horizontal(|ui| {
+            if self.can_change_photos() && ui.button("Change in Capture…").on_hover_text("Opens the photos again in Ferret Capture, with their outlines and marks. Send them from there when they are changed: your work on the pieces here is kept").clicked() {
+                self.change_photos();
+            }
+            let gone = self.removed_scans().len();
+            if gone > 0 && ui.button(format!("Bring back {gone} removed")).on_hover_text("Pieces of these photos that you removed here. They stay away when Capture sends the photos again, until you bring them back").clicked() {
+                self.restore_scans();
+            }
+        });
     }
 
     /// Arrows and match marks of the photo pieces, as pattern lines and letters.
@@ -339,3 +421,7 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "capture_tests.rs"]
+mod tests;

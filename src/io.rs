@@ -396,6 +396,9 @@ pub fn save_project(
         let _ = writeln!(s, "fabextra {} {} {} {} {}", fb.margin, fb.auto_flip as u8, fb.to_paper as u8, last(fb.last_m), last(fb.last_yd));
         let _ = writeln!(s, "fabpile {} {} {} {}", fb.pile.length, fb.pile.density, fb.pile.structure, fb.pile.bend);
         let _ = writeln!(s, "fabrelief {}", fb.relief);
+        if !fb.fit.is_empty() {
+            let _ = writeln!(s, "fabfit {}", fb.fit);
+        }
         if !fb.notes.is_empty() {
             let _ = writeln!(s, "fabnote {}", fb.notes.replace('\n', " "));
         }
@@ -567,6 +570,11 @@ pub fn load_project(text: &str) -> Result<ProjectData, String> {
                 let v = nums();
                 if let (Some(fb), true) = (fabrics.last_mut(), v.len() >= 4) {
                     fb.pile = crate::pattern::Pile { length: v[0], density: v[1], structure: v[2], bend: v[3] };
+                }
+            }
+            "fabfit" => {
+                if let Some(fb) = fabrics.last_mut() {
+                    fb.fit = rest.to_string();
                 }
             }
             "pgrain" => {

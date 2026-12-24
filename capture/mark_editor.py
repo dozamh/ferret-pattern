@@ -5,7 +5,7 @@ import cv2 as cv
 from PySide6.QtCore import Qt,QPointF
 from PySide6.QtGui import QColor,QPen
 from PySide6.QtWidgets import QListWidget,QLineEdit
-import ink
+import ink,batch
 
 def point(v):return QPointF(float(v[0]),float(v[1]))
 
@@ -22,7 +22,7 @@ class MarkEditor:
         self.mark_id=None;self.gesture=None;self.draw_kind=None
         self.mark_title=label('Marks','cap')
         v.addWidget(self.mark_title)
-        v.addWidget(label('Review the dashed suggestions. Only accepted marks export.','hint'))
+        v.addWidget(label('All of these go along to Ferret Pattern and into exports. The dashed ones were found by the app: check them, and remove the wrong ones.','hint'))
         self.draw_buttons={}
         for kind,name in [('fur','Draw arrow'),('tick','Draw tick')]:
             b=button(name,lambda k=kind:self.start_draw(k));b.setCheckable(True);self.draw_buttons[kind]=b
@@ -58,26 +58,15 @@ class MarkEditor:
         self.choose('Marks')
         self.draw_kind=None;self.gesture=None
         self.rescan(missing=True)
-        self.say('Dashed marks need review. Accepted arrows are blue and ticks are yellow. Remove false detections with Delete.')
+        self.say('Arrows are blue, ticks are yellow, and dashed ones are not checked yet. Take wrong ones out with Delete; the rest goes along.')
 
     def rescan(self,missing=False):
         if not missing:
-            if any(True for _ in self.iter_marks()) and not self.confirm('Replace pending suggestions on this photo? Accepted marks and edits will be kept.'):return
+            if any(True for _ in self.iter_marks()) and not self.confirm('Look for arrows and ticks on this photo again? The ones you accepted, drew or changed stay.'):return
             self.record()
-        targets=[s for s in self.shapes if not missing or 'marks' not in s]
-        copies=[dict(points=s['points']) for s in targets]
-        try:ink.suggest(self.warp,self.ppm,copies)
+        try:found=batch.look_for_marks(self.warp,self.ppm,self.shapes,again=not missing)
         except Exception as ex:self.warn(str(ex));return
-        for s,t in zip(targets,copies):
-            kept=[m for m in s.get('marks',[]) if m['accepted']]
-            new=[]
-            for proposal in t.get('marks',[]):
-                if not any(m['kind']==proposal['kind'] and
-                        (math.dist(m['points'][0],proposal['points'][0])<4 or
-                        math.dist(m['points'][1],proposal['points'][1])<4) for m in kept):
-                    new.append(proposal)
-            s['marks']=kept+new
-        if targets:self.mark_dirty()
+        if found:self.mark_dirty()
         self.sync_marks()
 
     def sync_marks(self,key=None):
@@ -89,7 +78,7 @@ class MarkEditor:
             state='OK' if mark['accepted'] else '?'
             pending+=int(not mark['accepted'])
             self.mark_list.addItem(f"{state:3}   {self.shapes[ident[0]]['name']}   ·   {kind}  {mark.get('label','')}")
-        self.mark_title.setText(f'{len(self.keys)} marks    /    {pending} to review')
+        self.mark_title.setText(f'{len(self.keys)} marks'+(f'    /    {pending} not checked' if pending else ''))
         idx=self.keys.index(key) if key in self.keys else -1
         self.mark_list.setCurrentRow(idx);self.mark_list.blockSignals(False)
         self.choose_mark(idx)
@@ -101,8 +90,7 @@ class MarkEditor:
         self.code.setEnabled(bool(m and m['kind']=='tick'))
         self.code.setText(m.get('label','') if m else '')
         self.reverse_btn.setEnabled(bool(m and m['kind']=='fur'))
-        self.keep_btn.setEnabled(bool(m))
-        self.keep_btn.setText('Unaccept' if m and m['accepted'] else 'Accept')
+        self.keep_btn.setEnabled(bool(m and not m['accepted']))
         self.delete_btn.setEnabled(bool(m))
         self.start_draw(None);self.view.update()
 
@@ -127,7 +115,7 @@ class MarkEditor:
         m=self.current_mark();key=self.mark_id
         if op=='photo':
             if not self.keys:return
-            if not self.confirm('Accept every suggestion on this photo, including all arrows and ticks?'):return
+            if not self.confirm('Mark all arrows and ticks on this photo as checked?'):return
             self.record()
             for _,item in self.iter_marks():item['accepted']=True
         elif not m:return
@@ -137,7 +125,7 @@ class MarkEditor:
                 self.shapes[key[0]]['marks'].pop(key[1]);key=None
             elif op=='flip' and m['kind']=='fur':
                 m['points'].reverse();m['accepted']=True
-            elif op=='keep':m['accepted']=not m['accepted']
+            elif op=='keep':m['accepted']=True
         self.dirty=True;self.sync_marks(key)
 
     def owner(self,p):
@@ -219,7 +207,6 @@ class MarkEditor:
                 for cc,off in [('#202020',[6,1]),('#fff5c4',[5,0])]:
                     p.setPen(QColor(cc));p.drawText(point(y+off),code)
         for key,m in self.iter_marks():
-            if not review and not m['accepted']:continue
             selected=review and key==self.mark_id
             pts=m['points']
             if selected and self.gesture and self.gesture[0]=='edit':pts=self.tentative(self.view.world(self.view.mouse))

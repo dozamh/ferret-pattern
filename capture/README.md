@@ -1,6 +1,6 @@
-# Ferret Capture 0.8 | Windows
+# Ferret Capture 0.9 | Windows
 
-Opened from Ferret Pattern (**Capture ▸ From photos…**) it has a **Send to Ferret Pattern** button: every outline goes to the 2D view with its accepted arrows and ticks, and sending again updates the pieces there. It closes together with Ferret Pattern. Before closing, it asks about photo work that is neither sent nor saved: **Send to Ferret Pattern**, **Save session**, **Don't save** or **Cancel**. Started on its own it works as before.
+Opened from Ferret Pattern (**Capture ▸ From photos…**) it has a **Send to Ferret Pattern** button: every outline goes to the 2D view with all its arrows and ticks, and sending again updates the pieces there. **Capture ▸ Change the photo…** in Ferret Pattern opens sent photos here again, with their calibration, outlines and marks. It closes together with Ferret Pattern. Before closing, it asks about photo work that is neither sent nor saved: **Send to Ferret Pattern**, **Save session**, **Don't save** or **Cancel**. Started on its own, it opens Ferret Pattern when you send.
 
 Run FerretCapture.exe. No installer, network service or Ferret Pattern installation is required. The app starts empty. Keep the executable alongside its _internal folder. To move it, copy the whole Ferret Capture directory.
 
@@ -16,14 +16,14 @@ Multi-photo exports preserve scale, orientation and the layout within each photo
 
 ## Review fur direction and matching marks
 
-After checking the outlines, open **3 Marks** for each photo. The first time you open this tab on a calibrated photo, Capture looks for arrows and short ticks near the edges of the pieces. Zoom in with the wheel. Dark pen on light tape works best. Folds, shadows and printed lines can look like marks. Check for missed faint strokes and reversed arrows.
+After checking the outlines, open **3 Marks** for each photo. Capture looks for arrows and short ticks near the edges as soon as it has the outlines. All of them are sent and exported, also those you did not check, so remove wrong ones. It finds no other pen lines and no writing. Zoom in with the wheel. Dark pen on light tape works best. Folds, shadows and printed lines can look like marks. Check for missed faint strokes and reversed arrows.
 
-1. Click a mark in the photo or list. The selected mark is orange. A question mark in the list means pending review. Choose **Accept** to mark it OK, **Unaccept** to return it to review, or **Remove** to discard it.
+1. Click a mark in the photo or list. The selected mark is orange. A dashed line and a question mark in the list mean that you did not check it yet. Choose **Accept** to mark it OK, **Unaccept** to return it to review, or **Remove** to discard it.
 2. Drag either endpoint to adjust length and direction, or drag the line to move it. **Reverse** flips a fur arrow. Edits are accepted automatically. Ctrl+Z undoes an edit and Ctrl+Y redoes it.
 3. For a missing mark choose **Draw arrow** and drag from tail to tip in the direction the fur lies. For **Draw tick**, drag from the edge inwards. Give matching ticks the same optional code, such as A1. Capture finds individual strokes and leaves pairing to you.
-4. **Accept photo** accepts all remaining suggestions on this photo after confirmation. **Re-scan ink** keeps accepted marks and replaces pending ones. It may suggest deleted marks again. Save a session before recalibrating or detecting outlines again, as those operations replace the marked pieces.
+4. **Accept photo** accepts all remaining suggestions on this photo after confirmation. **Re-scan ink** keeps accepted marks and replaces pending ones. It may suggest deleted marks again. Calibrating or detecting outlines again keeps the names and the accepted marks of pieces that are still in the same place.
 
-**Save session** keeps both pending and accepted marks with the original photos. **Export all** includes only accepted marks. Check each photo before exporting. Ticks are drawn as annotations and leave the cutting outline intact.
+**Save session** keeps both pending and accepted marks with the original photos. **Export all** and **Send to Ferret Pattern** include both. Check each photo before exporting. Ticks are drawn as annotations and leave the cutting outline intact.
 
 SVG stores marks as separate paths. DXF uses FUR_DIRECTION and MATCH_MARKS layers with lines and optional text labels. JSON keeps marks with each piece. Each mark has a kind (fur or tick) and two points in millimetres, with X right and Y down. Fur points run from tail to tip. For multiple photos, marks move with their pieces.
 
@@ -40,7 +40,7 @@ Open the original JPEG or drop it into the window. When a reliable reference is 
 
 ## Photo test
 
-Opening the original IMG_5243.jpeg automatically located both references and detected eight exterior contours. IMG_5243-review.fscan includes five arrow suggestions and 28 possible matching ticks, all pending review. In this example, Background contrast uses threshold 46, minimum area 8 cm² and simplification 1.8 mm. Click Detect outlines after changing settings. Undo restores the previous geometry.
+Opening the original IMG_5243.jpeg automatically located both references and detected eight exterior contours. IMG_5243-review.fscan includes five arrow suggestions and 28 possible matching ticks, none checked yet. In this example, Background contrast uses threshold 46, minimum area 8 cm² and simplification 1.8 mm. Click Detect outlines after changing settings. Undo restores the previous geometry.
 
 - Check the protruding paper around the tape, particularly pieces 01 and 08. The detector follows the visible silhouette. It cannot decide which layer is the intended edge.
 - Open darts can be captured. Check narrow slits and the two deep notches of piece 02 by zooming in. Touching pieces may appear as one. Trace replacements before removing the original.
@@ -72,7 +72,7 @@ Calibrate + detect opens a perspective-corrected view in millimetres. Check the 
 
 SVG has explicit millimetre dimensions and a 2 mm artboard margin. Print at actual size. DXF uses closed lightweight polylines with millimetre units and Y up. JSON contains named closed loops in mm with X right, Y down. The first point is implicitly connected to the last. The app checks for crossed or collapsed polygons before exporting.
 
-A future Ferret window can pass a photo path at launch and read the chosen JSON export. In a Ferret adapter, convert mm to cm and invert the Y axis once, preserve the original scan as an independent shape and ask whether each edge already includes seam allowance. No integration or .fpat changes are included.
+Ferret Pattern and this window share a private folder in the temporary files (`link.py`, and `link.rs` and `capture.rs` in Ferret Pattern). `send-*.json` is a JSON export with an entry for each photo (`session`), so that it can be opened here again, and the ids of photos that were removed (`dropped_ids`). The pictures lie beside it as `photo-<id>.img`. Ferret Pattern deletes the file once it took the pieces; `no` holds the reason if it did not. `open.json` names photos to open here and the piece to show. Pieces keep their id through every change: by it Ferret Pattern knows which piece to update.
 
 ## Build and test
 

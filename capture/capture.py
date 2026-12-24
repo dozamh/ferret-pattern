@@ -208,10 +208,9 @@ class View(QWidget):
 class Window(QWidget,MarkEditor):
     def __init__(self,initial=None,ferret=None,parent=None):
         super().__init__()
-        self.link=link.Link(ferret) if ferret else None
-        self.parent_app=link.Program(parent) if ferret and parent else None
+        self.link=link.Link(ferret,link.Program(parent) if parent else None) if ferret else None
         self._dirty=False;self.rev=0;self.closing=False;self.asking=False;self.sending=False
-        self.setWindowTitle('Ferret Capture   v0.8'+('   /   connected to Ferret Pattern' if ferret else ''))
+        self.name_window()
         self.resize(1230,815);self.setMinimumSize(860,570);self.setAcceptDrops(True)
         self.setWindowIcon(QIcon(str(Path(__file__).with_name('icon.ico'))))
         self.sel=-1;self.shapes=[];self.raw=True;self.dirty=False;self.cal=None;self.picks=[];self.sample=None
@@ -225,13 +224,12 @@ class Window(QWidget,MarkEditor):
         self.dropbtn=button('×',self.remove_photo);self.dropbtn.setFixedWidth(28)
         self.dropbtn.setToolTip('Remove this photo from the session')
         self.savebtn=button('Save session',self.save)
-        self.exportbtn=button('Export…',self.export,'' if ferret else 'primary')
+        self.exportbtn=button('Export…',self.export)
         self.sendbtn=button('Send to Ferret Pattern',self.send,'primary')
-        if not ferret:self.sendbtn.hide()
-        self.sendbtn.setToolTip('Put these pieces, with their arrows and marks, on the fabric in Ferret Pattern. Send again after a change to update them.')
+        self.sendbtn.setToolTip('Put these pieces, with their arrows and marks, on the fabric in Ferret Pattern. Send again after a change: the pieces are updated there and your work on them is kept.')
         self.openbtn=button('Open…',self.open_file)
         self.openbtn.setToolTip('Add one or more photos, or open a saved session')
-        top=row(label('Ferret Capture','title'),self.selector,self.dropbtn,self.openbtn,self.savebtn,self.exportbtn,*([self.sendbtn] if ferret else []))
+        top=row(label('Ferret Capture','title'),self.selector,self.dropbtn,self.openbtn,self.savebtn,self.exportbtn,self.sendbtn)
         top.setStretch(1,1);root.addLayout(top)
         self.selector.currentIndexChanged.connect(self.switch_photo)
         layout=QHBoxLayout();root.addLayout(layout,1)
@@ -306,8 +304,9 @@ class Window(QWidget,MarkEditor):
         self.hint.setText('Ctrl O  Open photo or session')
         self.say('Open one or more photos or drop them here to start.')
         QTimer.singleShot(0,lambda:self.start(initial))
-        if self.link:
-            self.watch=QTimer(self);self.watch.timeout.connect(self.listen);self.watch.start(400)
+        self.watch=QTimer(self);self.watch.timeout.connect(self.listen);self.watch.start(300)
+    def name_window(self):
+        self.setWindowTitle('Ferret Capture   v0.9'+('   /   connected to Ferret Pattern' if self.link else ''))
     @property
     def dirty(self):
         """There is photo work that is neither saved as a session nor in Ferret Pattern."""
@@ -324,20 +323,46 @@ class Window(QWidget,MarkEditor):
         if self.link.wants_front():self.to_front()
         # one question at a time: an open window of this app is answered first
         if self.asking or self.closing or QApplication.activeModalWidget():return
+        if not self.sending:self.open_given()
         if self.link.wants_quit():
             # close() is False when the person cancels: Ferret Pattern stays open too. Pieces on
             # their way close this window when they arrive
             if not self.close() and not self.sending:self.link.stay()
-        elif self.parent_app and self.parent_app.gone():
+        elif self.link and self.link.gone():
+            alone=self.link.made
             self.go_alone()
-            self.close()
+            # Ferret Pattern opened this window, so the two go together
+            if not alone:self.close()
+    def open_given(self):
+        """Open the photos that Ferret Pattern wants to have changed here."""
+        got=self.link.to_open() if self.link else None
+        if not got:return
+        given,pick=got
+        if given:
+            if not self.discard('opening the photos from Ferret Pattern',self.open_given):
+                if not self.sending:self.link.opened(False)
+                return
+            try:items=[self.link.photo(g) for g in given]
+            except Exception as ex:
+                self.link.opened(False);self.warn('The photos from Ferret Pattern could not be opened. '+str(ex));return
+            self.view.draft=[];self.photos=items;self.active=-1
+            self.link.had={item.data['uid'] for item in items}
+        self.link.opened()
+        at=[(i,j) for i,item in enumerate(self.photos) for j,s in enumerate(self.shapes if i==self.active else item.data['pieces']) if pick and s.get('id')==pick]
+        i,j=at[0] if at else (0,None)
+        if (given or at) and i!=self.active:
+            if given or self.may_switch():
+                if not given:self.remember()
+                self.activate(i)
+        if at and i==self.active and not self.raw:self.pick(j)
+        if given:
+            self.dirty=False
+            self.say(f'{len(given)} photo'+('s' if len(given)!=1 else '')+' from the project in Ferret Pattern. Change what you like and send again: your work there is kept.')
     def go_alone(self):
         """Ferret Pattern is gone: there is nobody to send to any more."""
-        self.watch.stop();self.link.tidy();self.link=None;self.parent_app=None
-        self.sendbtn.hide();self.exportbtn.setObjectName('primary')
-        self.exportbtn.style().unpolish(self.exportbtn);self.exportbtn.style().polish(self.exportbtn)
-        self.setWindowTitle('Ferret Capture   v0.8')
-        self.say('Ferret Pattern has closed. You can still save a session or export the outlines.')
+        if self.sending:self.sending=False;self.dirty=True
+        self.link.tidy();self.link=None;self.name_window();self.show_counts()
+        self.say('Ferret Pattern has closed. Your photos are still here: save a session, or send them to open it again.')
     def start(self,path):
         if path:self.load_many(path if isinstance(path,list) else [path])
 
@@ -364,7 +389,7 @@ class Window(QWidget,MarkEditor):
         box.setText(f'<b>Keep your photo work before {before}?</b>');box.setInformativeText(text)
         got={}
         can=self.dirty and not self.view.draft
-        if self.link and can and (self.shapes or any(p.data['pieces'] for p in self.photos)):
+        if can and (self.shapes or any(p.data['pieces'] for p in self.photos)):
             got[box.addButton('Send to Ferret Pattern',QMessageBox.AcceptRole)]='send'
         if can:got[box.addButton('Save session…',QMessageBox.AcceptRole)]='save'
         got[box.addButton("Don't save",QMessageBox.DestructiveRole)]='drop'
@@ -388,12 +413,16 @@ class Window(QWidget,MarkEditor):
             return False
         finally:self.asking=False
     def closeEvent(self,ev):
-        if self.closing:return
+        if self.closing:self.watch.stop();return
         def sent():
+            if self.link and self.link.made:self.link.tidy()
             self.closing=True;self.close()
         self.sending=False
         # when the pieces are on their way this window closes as soon as they have arrived
-        if self.asking or not self.discard('closing',sent):ev.ignore()
+        if self.asking or not self.discard('closing',sent):ev.ignore();return
+        # the folder this window made goes with it, unless Ferret Pattern still has to read it
+        if self.link and self.link.made:self.link.tidy()
+        self.watch.stop()
     def dragEnterEvent(self,ev):
         if ev.mimeData().hasUrls():ev.acceptProposedAction()
     def dropEvent(self,ev):
@@ -435,7 +464,7 @@ class Window(QWidget,MarkEditor):
         self.selector.setEnabled(bool(self.photos))
         self.dropbtn.setEnabled(bool(self.photos))
         self.savebtn.setEnabled(bool(self.photos))
-        self.exportbtn.setEnabled(bool(self.photos));self.sendbtn.setEnabled(bool(self.photos))
+        self.exportbtn.setEnabled(bool(self.photos));self.sendbtn.setEnabled(bool(self.photos or (self.link and self.link.had)))
         self.exportbtn.setText(f'Export all ({count})…' if len(self.photos)>1 else 'Export…')
         self.exportbtn.setToolTip(f'{need} photos need review' if need else 'Export all outlines at measured size')
     def switch_photo(self,i):
@@ -464,6 +493,7 @@ class Window(QWidget,MarkEditor):
             self.picks=copy.deepcopy(draft['points']);self.pick_hint()
             params=d['settings'];self.method.setCurrentIndex(params[0])
             for o,num in zip((self.threshold,self.area,self.eps),params[1:]):o.setValue(num)
+            if not self.raw:batch.look_for_marks(self.warp,self.ppm,self.shapes)
             if self.raw:
                 self.view.show_image(self.src,1);self.choose('Edit');self.refresh(d.get('sel',-1))
             else:
@@ -520,7 +550,10 @@ class Window(QWidget,MarkEditor):
                     key=os.path.normcase(os.path.abspath(path))
                     if key in sources:
                         errors.append(Path(path).name+' is already loaded.');continue
-                    item=batch.import_image(e.read_photo(path),Path(path).name,key)
+                    img,raw=e.load_photo(path)
+                    if any(p.png==raw for p in self.photos):
+                        errors.append(Path(path).name+' is already loaded.');continue
+                    item=batch.import_image(img,Path(path).name,key,raw)
                     self.photos.append(item);sources.add(key)
                 except Exception as ex:errors.append(Path(path).name+' — '+str(ex))
         finally:
@@ -609,7 +642,7 @@ class Window(QWidget,MarkEditor):
         self.mode.setCurrentIndex(self.cal['mode']);self.w.setValue(self.cal['width']);self.h.setValue(self.cal['height'])
         self.picks=copy.deepcopy(self.cal['points']);self.pick_hint()
     def apply(self,automatic=False):
-        if self.cal and not self.confirm('Recalibrate this photo and replace its outlines, marks and undo history? Other photos will stay unchanged.'):return
+        if self.cal and not self.confirm('Recalibrate this photo and find its outlines again? Pieces that are found again keep their names and checked marks. Its undo history is cleared, and other photos stay unchanged.'):return
         cal=dict(mode=self.mode.currentIndex(),points=copy.deepcopy(self.picks),width=self.w.value(),height=self.h.value())
         try:
             warp,ppm,valid=e.rectify(self.src,cal)
@@ -618,6 +651,11 @@ class Window(QWidget,MarkEditor):
             if automatic:self.say('Check the references and adjust manually. '+str(ex))
             else:self.warn(ex)
             return
+        if self.cal:
+            # the same place on the photo, in the old and in the new millimetres
+            H=e.plane(self.src.shape,cal)[0]@np.linalg.inv(e.plane(self.src.shape,self.cal)[0])
+            batch.keep_known(self.shapes,shapes,H)
+        batch.look_for_marks(warp,ppm,shapes)
         if automatic:cal['automatic']=True
         self.cal=cal;self.warp=warp;self.ppm=ppm;self.valid=valid;self.sample=None
         self.undo.clear();self.redo.clear();self.dirty=True
@@ -637,10 +675,11 @@ class Window(QWidget,MarkEditor):
     def run(self):
         if self.raw:return
         if self.view.draft:self.warn('Close or cancel your trace first.');return
-        if any(True for _ in self.iter_marks()) and not self.confirm('Replace outlines and their marks on this photo? Undo restores them.'):return
+        if any(m['accepted'] for _,m in self.iter_marks()) and not self.confirm('Find the outlines on this photo again? Pieces that are found again keep their names and checked marks. Undo restores the rest.'):return
         try:shapes,clipped=e.detect(self.warp,self.ppm,self.valid,*self.settings(),self.sample)
         except Exception as ex:self.warn(ex);return
-        self.record();self.shapes=shapes;self.choose('Edit');self.changed(0);self.report(clipped)
+        self.record();batch.keep_known(self.shapes,shapes);batch.look_for_marks(self.warp,self.ppm,shapes)
+        self.shapes=shapes;self.choose('Edit');self.changed(0);self.report(clipped)
     def report(self,count):
         self.say(f'{len(self.shapes)} outlines   •   {count} touching the frame or mask skipped. '+('Check scale with Measure. Remove the check bar if detected.' if self.shapes else 'Try a background sample, adjust threshold or trace manually.'))
 
@@ -681,6 +720,7 @@ class Window(QWidget,MarkEditor):
     def finish(self):
         if not e.simple(self.view.draft):self.say('Trace at least 3 points without crossing the outline.');return
         self.record();self.shapes.append(dict(name=f'Trace {len(self.shapes)+1:02d}',points=self.view.draft))
+        batch.look_for_marks(self.warp,self.ppm,self.shapes)
         self.view.draft=[];self.choose('Edit');self.changed(len(self.shapes)-1)
     def refresh(self,i):
         self.list.blockSignals(True);self.list.clear()
@@ -728,7 +768,8 @@ class Window(QWidget,MarkEditor):
         self.say('Outlines restored.')
     def ready(self):
         if not self.photos or not self.may_switch():return False
-        self.remember();return True
+        self.remember();batch.complete(self.photos)
+        self.view.update();return True
     def save(self):
         if not self.ready():return
         path=QFileDialog.getSaveFileName(self,'Save all photos and outlines','Pattern.fscan','Ferret Capture (*.fscan)')[0]
@@ -738,8 +779,8 @@ class Window(QWidget,MarkEditor):
             batch.save_project(path,self.photos,self.active)
             self.dirty=False;self.say(f'Saved {len(self.photos)} photo(s)   •   '+Path(path).name)
         except Exception as ex:self.warn(ex)
-    def collect(self,what):
-        """All outlines ready to leave (outlines, number of accepted marks), or None."""
+    def collect(self):
+        """All outlines ready to leave (outlines, their marks in words), or None."""
         if not self.ready():return None
         for i,item in enumerate(self.photos):
             d=item.data
@@ -751,34 +792,47 @@ class Window(QWidget,MarkEditor):
                 return None
         shapes=batch.combined(self.photos)
         marks=[m for s in shapes for m in s.get('marks',[])]
-        approved=sum(m['accepted'] for m in marks)
-        if len(marks)>approved and not self.confirm(f'{what} {len(shapes)} outlines with {approved} accepted marks? {len(marks)-approved} suggestions will be left out. Choose No to review them in Marks.'):return None
-        return shapes,approved
+        a=sum(m['kind']=='fur' for m in marks);t=len(marks)-a;new=sum(not m['accepted'] for m in marks)
+        text=f'{a} arrow'+('s' if a!=1 else '')+f' and {t} tick'+('s' if t!=1 else '')
+        if new:text+=f' ({new} not checked yet, see Marks)'
+        return shapes,text
     def send(self,then=None):
         """Hand every outline over to Ferret Pattern. `then` runs once they have arrived."""
-        got=self.collect('Send')
+        if self.sending:self.say('Ferret Pattern is still taking in what you sent before.');return
+        # (when every photo was taken out, that is what Ferret Pattern has to know)
+        got=self.collect() if self.photos or not (self.link and self.link.had) else ([],'no marks')
         if not got:return
-        try:n=self.link.send(self.photos)
+        if self.link and self.link.gone():self.go_alone()
+        opening=not self.link
+        try:
+            if opening:self.link=link.Link.open();self.name_window()
+            n=self.link.send(self.photos)
         except Exception as ex:self.warn(ex);return
         self.sending=True;rev=self.rev
-        self.say(f'Sending {n} pieces to Ferret Pattern…')
-        def check(left):
-            if not self.link:return
-            if self.link.arrived():
+        self.say('Opening Ferret Pattern…' if opening else f'Sending {n} pieces to Ferret Pattern…')
+        way=self.link
+        def check(tries):
+            # (when Ferret Pattern closes meanwhile, `listen` notices and the work counts as unsaved)
+            if self.link is not way:return
+            came=way.arrived()
+            if came:
                 # they are safe there, unless something changed here meanwhile
                 self.sending=False
                 if self.rev==rev:self.dirty=False
-                self.say(f'Ferret Pattern has the {n} pieces and {got[1]} marks. Change them here and send again to update them there.')
-                if then:self.link.stay() if self.dirty else then()
-            elif left:QTimer.singleShot(300,lambda:check(left-1))
+                self.show_counts()
+                self.say(f'Ferret Pattern has the {n} pieces, with {got[1]}. Change them here and send again to update them there.')
+                if then:way.stay() if self.dirty else then()
+            elif came is False:
+                self.sending=False;way.stay()
+                self.warn('Ferret Pattern could not take the pieces: '+(way.why or 'it did not say why')+'.')
             else:
-                self.sending=False;self.link.stay()
-                self.warn('Ferret Pattern did not pick up the pieces. Is it busy with a question of its own? Try again, or save a session to keep your work.')
-        check(40)
+                if tries==20:self.say('Ferret Pattern takes the pieces as soon as the question that is open there is answered.')
+                QTimer.singleShot(200,lambda:check(tries+1))
+        check(0)
     def export(self):
-        got=self.collect('Export')
+        got=self.collect()
         if not got:return
-        shapes,approved=got
+        shapes,marks=got
         path,fmt=QFileDialog.getSaveFileName(self,'Export all outlines at measured size','Outlines',
             'SVG outlines (*.svg);;DXF millimetres (*.dxf);;Ferret Capture JSON (*.json)')
         if not path:return
@@ -788,7 +842,7 @@ class Window(QWidget,MarkEditor):
         try:
             text=e.export_data(shapes,kind)
             Path(path).write_text(text,encoding='utf-8')
-            self.say(f'Exported {len(shapes)} outlines and {approved} marks from {len(self.photos)} photo(s) in mm   •   '+Path(path).name)
+            self.say(f'Exported {len(shapes)} outlines with {marks} from {len(self.photos)} photo(s) in mm   •   '+Path(path).name)
         except Exception as ex:self.warn(ex)
 
 STYLE="""
@@ -849,15 +903,13 @@ def main():
         if ferret and not Path(ferret).is_dir():ferret=None
     edit='--auto-edit' in args
     if edit:args.remove('--auto-edit')
-    if '--auto-send' in args:args.remove('--auto-send');auto=bool(ferret)
+    if '--auto-send' in args:args.remove('--auto-send');auto=True
     win=Window(args,ferret,int(parent) if parent and parent.isdigit() else None)
     win.show()
     if auto:
-        # check of the hand-over without a mouse: accept every mark of the photo given and send it
+        # check of the hand-over without a mouse: send the photo given
         def go():
-            win.confirm=lambda text:True
-            win.tabs.setCurrentIndex(2);win.mark_action('photo');win.send()
-            del win.confirm
+            win.send()
             # --auto-edit: a change after sending, to check the question when closing
             if edit:QTimer.singleShot(4000,win.mark_dirty)
         QTimer.singleShot(1500,go)

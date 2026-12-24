@@ -10,6 +10,11 @@ const GRAIN_NEAR: f32 = 16.0;
 
 type Proj = Vec<Option<(Pos2, f64)>>;
 
+/// An angle as it is read out: 0 to 359, never "-0" or "360".
+fn whole_deg(d: f64) -> i64 {
+    (d.round() as i64).rem_euclid(360)
+}
+
 impl App {
     pub(super) fn editors(&mut self, ui: &mut egui::Ui) {
         let full = ui.max_rect();
@@ -1156,7 +1161,7 @@ impl App {
                         self.fmt_len(hi[1] - lo[1]),
                         a,
                         self.unit.label(),
-                        isl.angle.to_degrees().rem_euclid(360.0)
+                        whole_deg(isl.angle.to_degrees())
                     ),
                     FontId::proportional(12.0),
                     Color32::WHITE,
@@ -1604,7 +1609,7 @@ impl App {
             let cs = self.uv_to_screen(rect, c);
             let mut label = self.piece_label(ii);
             if let Some(d) = isl.dir.filter(|_| !copy) {
-                label.push_str(&format!("  {d:.0}°"));
+                label.push_str(&format!("  {}°", whole_deg(d)));
             }
             let ink = Color32::from_rgb(0x14, 0x14, 0x14);
             painter.text(cs + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(fs), ink);
@@ -1661,7 +1666,7 @@ impl App {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                if self.mesh.polys.is_empty() { "No model yet\nFile ▸ Open a model or project, or drop a file on the window\nCapture ▸ From photos: bring in paper patterns you photographed" } else { if self.shut > 0 { "No flat pattern yet: this model is closed all around\nDraw a first line on it (K) and the pattern appears here" } else { "No pattern yet\nPress U to unwrap" } },
+                if self.mesh.polys.is_empty() { "No model yet\nFile ▸ Open a model or project, or drop a file on the window\nCapture ▸ From photos: bring in paper patterns you photographed\nAvatar ▸ From measurements: fit a garment on a client's avatar" } else { if self.shut > 0 { "No flat pattern yet: this model is closed all around\nDraw a first line on it (K) and the pattern appears here" } else { "No pattern yet\nPress U to unwrap" } },
                 FontId::proportional(15.0),
                 Color32::from_gray(160),
             );
@@ -1718,6 +1723,9 @@ impl App {
                             }
                             if self.selected_pieces().iter().any(|&i| self.islands[i].scan.is_some()) {
                                 ui.separator();
+                                if self.can_change_photos() && item(ui, "Change in Ferret Capture…") {
+                                    self.change_photos();
+                                }
                                 if item(ui, "Copy photo piece") {
                                     self.copy_scans(false);
                                 }

@@ -11,13 +11,25 @@ DICT = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
 MODES = ['Ferret markers', 'Frame · 4 corners', 'Reference beside pieces', 'Overhead · 2 points', 'Cards · 2 or more']
 METHODS = ['Background contrast', 'Light on dark', 'Dark on light', 'Neutral pieces on colour']
 
-def read_photo(file):
-    img = cv.imdecode(np.fromfile(file, np.uint8), cv.IMREAD_COLOR)
+def load_photo(file):
+    """The picture, and the file's own bytes to keep (packed anew only when it is made smaller)."""
+    raw = np.fromfile(file, np.uint8)
+    img = cv.imdecode(raw, cv.IMREAD_COLOR) if raw.size else None
     if img is None:
         raise ValueError('Cannot read photo. Try JPEG or PNG. Convert HEIC photos before loading.')
-    if max(img.shape[:2]) > 6000:
+    small = max(img.shape[:2]) <= 6000
+    if not small:
         img = cv.resize(img, None, fx=6000/max(img.shape[:2]), fy=6000/max(img.shape[:2]), interpolation=cv.INTER_AREA)
-    return img
+    keep = small and Path(file).suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp') and raw.size < 1.5e7
+    return img, raw.tobytes() if keep else pack(img)
+
+def read_photo(file):
+    return load_photo(file)[0]
+
+def pack(img):
+    ok, data = cv.imencode('.jpg', img, [cv.IMWRITE_JPEG_QUALITY, 95])
+    if not ok: raise ValueError('Could not store this photo.')
+    return data.tobytes()
 
 def markers(img,detail=False):
     gray = cv.cvtColor(img, cv.COLOR_BGR2GRAY)
@@ -104,10 +116,11 @@ def auto_reference(img):
         return found,dict(mode=4,width=cards.WIDTH,height=cards.HEIGHT,points=points),note
     return found,None,(message if len(found)==4 or duplicate else message+note)
 
-def rectify(img,cal):
+def plane(shape,cal):
+    """From a photo of this shape to mm: (matrix, width, height)."""
     mode,w,h=cal['mode'],cal['width'],cal['height']
     pts=np.float32(cal['points'])
-    ih,iw=img.shape[:2]
+    ih,iw=shape[:2]
     rect=np.float32([[0,0],[w,0],[w,h],[0,h]])
     full=np.float64([[0,0],[iw,0],[iw,ih],[0,ih]])
     if mode==4:
@@ -130,6 +143,14 @@ def rectify(img,cal):
         H[:2]-=np.outer(origin,H[2])
     if not (np.isfinite([w,h]).all() and 1<min(w,h) and max(w,h)<50000):
         raise ValueError('Check your reference dimensions and corner order.')
+    return H,w,h
+
+def rectify(img,cal):
+    mode=cal['mode']
+    pts=np.float32(cal['points'])
+    ih,iw=img.shape[:2]
+    H,w,h=plane(img.shape,cal)
+    rect=np.float32([[0,0],[w,0],[w,h],[0,h]])
     ppm=min(4.,3600/max(w,h))
     matrix=np.diag([ppm,ppm,1.])@H
     size=round(w*ppm),round(h*ppm)

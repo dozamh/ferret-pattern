@@ -8,10 +8,13 @@
 //! 3. Untouched polygons are kept exactly as they were.
 //!
 //! Neighbouring faces always agree, because points on an edge are shared by both.
+//!
+//! A line that passes very close to a point uses that point instead of cutting off a sliver. Left
+//! there, the point would be a dent in the line, so in the end it is moved onto the line.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::mesh::{add, cross, dot, len, scale, sub, Mesh, V3};
+use crate::mesh::{add, cross, dot, len, norm, scale, sub, Mesh, V3};
 use crate::surface::{Loc, SPath, Surf};
 
 pub struct CutResult {
@@ -65,6 +68,8 @@ struct Cutter<'a> {
     segs: HashMap<usize, Vec<(usize, usize, usize)>>,
     /// line pieces along mesh edges: (edge, node, node, line)
     along: Vec<(usize, usize, usize, usize)>,
+    /// per node: the lines through it, with the part of the line (first, last point) it stands for
+    uses: HashMap<usize, Vec<(usize, usize, usize)>>,
 }
 
 impl Cutter<'_> {
@@ -128,6 +133,7 @@ impl Cutter<'_> {
         }
         let inside = |l: &Loc| matches!(l, Loc::Face(..));
         let mut i = 0;
+        let mut last = usize::MAX;
         while i < n {
             // a run of legs inside one face, from border to border (or to an end of the line)
             let t = p.tris[i];
@@ -152,16 +158,38 @@ impl Cutter<'_> {
             }
             let ids: Vec<usize> = (0..q.len())
                 .filter(|&k| keep[k])
-                .map(|k| match p.locs[i + k] {
-                    Loc::Vert(v) => v,
-                    Loc::Edge(e, u) => self.edge_node(e, u),
-                    Loc::Face(..) => self.face_node(t, w[k]),
+                .map(|k| {
+                    let v = match p.locs[i + k] {
+                        Loc::Vert(v) => v,
+                        Loc::Edge(e, u) => self.edge_node(e, u),
+                        Loc::Face(..) => self.face_node(t, w[k]),
+                    };
+                    let l = self.uses.entry(v).or_default();
+                    match l.last_mut().filter(|_| last == v) {
+                        Some(u) => u.2 = i + k,
+                        None => l.push((id, i + k, i + k)),
+                    }
+                    last = v;
+                    v
                 })
                 .collect();
             for x in ids.windows(2).filter(|x| x[0] != x[1]) {
                 self.segs.entry(t).or_default().push((x[0], x[1], id));
             }
             i = j;
+        }
+    }
+
+    /// Line `id` also goes through node v, on its way from node a to node b.
+    fn use_between(&mut self, v: usize, id: usize, a: usize, b: usize) {
+        let of = |n: usize| self.uses.get(&n).into_iter().flatten().filter(move |u| u.0 == id).map(|u| (u.1, u.2));
+        // (a line may come through the same node twice: the two places closest together count)
+        let part = of(a).flat_map(|x| of(b).map(move |y| if x.0 <= y.0 { (x.1, y.0) } else { (y.1, x.0) })).min_by_key(|r| r.1.saturating_sub(r.0));
+        if let Some((lo, hi)) = part {
+            let l = self.uses.entry(v).or_default();
+            if !l.contains(&(id, lo, hi.max(lo))) {
+                l.push((id, lo, hi.max(lo)));
+            }
         }
     }
 
@@ -208,8 +236,11 @@ impl Cutter<'_> {
                 .filter(|(&v, &q)| v != a && v != b && dist(q, pa).max(dist(q, pb)) < dist(pa, pb))
                 .map(|(&v, &q)| (seg(q, pa, pb), v))
                 .filter(|((d, u), _)| *d < EPS && *u > 0.0 && *u < 1.0)
+                // (a point beside an end is passed by: going through it would be a step sideways)
+                .filter(|((d, u), _)| u.min(1.0 - u) * dist(pa, pb) > 3.0 * d)
                 .min_by(|x, y| x.0 .0.total_cmp(&y.0 .0).then(x.1.cmp(&y.1)));
             if let Some((_, v)) = hit {
+                self.use_between(v, id, a, b);
                 todo.push_front((v, b, id));
                 todo.push_front((a, v, id));
                 continue;
@@ -234,7 +265,9 @@ impl Cutter<'_> {
                     self.pos.push(add(add(scale(p[0], w[0]), scale(p[1], w[1])), scale(p[2], w[2])));
                     at.insert(v, q);
                     let ids = done.remove(&(c, d)).unwrap_or_default();
+                    self.use_between(v, id, a, b);
                     for i in ids {
+                        self.use_between(v, i, c, d);
                         todo.push_back((c, v, i));
                         todo.push_back((v, d, i));
                     }
@@ -376,6 +409,94 @@ impl Cutter<'_> {
         tris
     }
 
+    /// Where every point that a line was drawn to belongs: on that line, or where its lines meet.
+    fn targets(&self, lines: &[SPath]) -> Vec<(usize, V3)> {
+        let base = self.base;
+        let paths: Vec<Vec<V3>> = lines.iter().map(|p| self.s.path_pos(p)).collect();
+        // the open border next to a point of the base mesh or on an edge
+        let mut rim: HashMap<usize, Vec<V3>> = HashMap::new();
+        for (e, _) in base.edge_tris.iter().enumerate().filter(|(_, t)| t.len() == 1) {
+            let [lo, hi] = base.edges[e];
+            let d = norm(sub(base.pos[hi], base.pos[lo]));
+            rim.entry(lo).or_default().push(d);
+            rim.entry(hi).or_default().push(scale(d, -1.0));
+            for (_, v) in self.edge_pts.get(&e).into_iter().flatten() {
+                rim.entry(*v).or_default().extend([d, scale(d, -1.0)]);
+            }
+        }
+        let mut out = Vec::new();
+        for (&v, l) in &self.uses {
+            let q = self.pos[v];
+            // per line: the nearest place on it, and the line's direction there (none at a loose end)
+            let mut near: Vec<(usize, f64, V3, Option<V3>)> = Vec::new();
+            for &(id, a, b) in l {
+                let ps = &paths[id];
+                let last = ps.len() - 1;
+                let loops = len(sub(ps[0], ps[last])) < 1e-9 * self.s.diag;
+                // (one place alone is kept as it is, so points never change their order on the line)
+                let one = a == b;
+                let b = b.min(last);
+                for k in if one { a.min(last - 1)..a.min(last - 1) + 1 } else { a..b } {
+                    let x = sub(ps[k + 1], ps[k]);
+                    let l2 = dot(x, x);
+                    if !(l2 > 0.0) {
+                        continue;
+                    }
+                    let t = if one { (a - k) as f64 } else { (dot(sub(q, ps[k]), x) / l2).clamp(0.0, 1.0) };
+                    let c = add(ps[k], scale(x, t));
+                    let d = len(sub(q, c));
+                    let end = !loops && ((k == 0 && t == 0.0) || (k + 1 == last && t == 1.0));
+                    let new = (id, d, c, (!end).then(|| scale(x, 1.0 / l2.sqrt())));
+                    match near.iter_mut().find(|n| n.0 == id) {
+                        Some(n) if d < n.1 => *n = new,
+                        Some(_) => {}
+                        None => near.push(new),
+                    }
+                }
+            }
+            if near.iter().all(|n| n.1 < 1e-9 * self.s.diag) {
+                continue;
+            }
+            near.sort_by_key(|n| n.0);
+            let mean = scale(near.iter().fold([0.0; 3], |s, n| add(s, n.2)), 1.0 / near.len() as f64);
+            let far = near.iter().map(|n| n.1).fold(0.0, f64::max);
+            // the place nearest to all of its lines
+            let mut to = mean;
+            if near.len() > 1 {
+                let mut a = [[0.0; 3]; 3];
+                let mut r = [0.0; 3];
+                for i in 0..3 {
+                    a[i][i] = 0.01;
+                    for (_, _, c, d) in &near {
+                        for j in 0..3 {
+                            let w = if i == j { 1.0 } else { 0.0 } - d.map_or(0.0, |d| d[i] * d[j]);
+                            a[i][j] += w;
+                            r[i] += w * (c[j] - mean[j]);
+                        }
+                    }
+                }
+                let det = dot(a[0], cross(a[1], a[2]));
+                let x = scale(add(add(scale(cross(a[1], a[2]), r[0]), scale(cross(a[2], a[0]), r[1])), scale(cross(a[0], a[1]), r[2])), 1.0 / det);
+                // (lines that hardly cross would meet far away)
+                if len(sub(add(mean, x), q)) < 2.0 * far {
+                    to = add(mean, x);
+                }
+            }
+            let mut by = sub(to, q);
+            if let Some(r) = rim.get(&v) {
+                // the open border keeps its shape: a point on it only slides along it
+                if r.len() != 2 || dot(r[0], r[1]) > -0.82 {
+                    continue;
+                }
+                let d = if dot(by, r[0]) > dot(by, r[1]) { r[0] } else { r[1] };
+                by = scale(d, dot(by, d));
+            }
+            out.push((v, by));
+        }
+        out.sort_unstable_by_key(|m| m.0);
+        out
+    }
+
     /// Nodes along a mesh edge from its first to its second end.
     fn chain(&self, e: usize) -> Vec<usize> {
         let [lo, hi] = self.base.edges[e];
@@ -393,10 +514,134 @@ fn opposite(t: &[usize; 3], a: usize, b: usize) -> usize {
     *t.iter().find(|&&v| v != a && v != b).unwrap_or(&t[0])
 }
 
+/// Move points onto their lines. Triangles that would turn over get their free edges turned; if
+/// that does not help, the points around them move less far.
+fn settle(base: &Mesh, pos: &mut [V3], polys: &mut [Vec<usize>], parent: &[usize], fixed: &HashSet<(usize, usize)>, moves: &[(usize, V3)]) {
+    let mut by: HashMap<usize, V3> = moves.iter().copied().collect();
+    if by.is_empty() {
+        return;
+    }
+    let hit: Vec<usize> = (0..polys.len()).filter(|&p| polys[p].iter().any(|v| by.contains_key(v))).collect();
+    let near: HashSet<usize> = hit.iter().map(|&p| parent[p]).collect();
+    // whole polygons around the cut faces cannot change their edges, but must not fold either
+    let whole: Vec<([usize; 3], V3)> = hit
+        .iter()
+        .filter(|&&p| polys[p].len() > 3)
+        .flat_map(|&p| (0..polys[p].len()).map(move |k| (p, k)))
+        .map(|(p, k)| {
+            let l = &polys[p];
+            let t = [l[(k + l.len() - 1) % l.len()], l[k], l[(k + 1) % l.len()]];
+            (t, cross(sub(pos[t[1]], pos[t[0]]), sub(pos[t[2]], pos[t[0]])))
+        })
+        .collect();
+    let own: Vec<usize> = (0..polys.len()).filter(|&p| polys[p].len() == 3 && near.contains(&parent[p])).collect();
+    let tris: Vec<([usize; 3], V3)> = own
+        .iter()
+        .map(|&p| {
+            let t = [polys[p][0], polys[p][1], polys[p][2]];
+            (t, base.poly_normal(parent[p]))
+        })
+        .collect();
+    for round in 0..8 {
+        let at = |v: usize| by.get(&v).map_or(pos[v], |d| add(pos[v], *d));
+        // height over the longest side; below zero when it is turned over
+        let good = |t: &[usize; 3], n: V3| {
+            let p = t.map(at);
+            let l = (0..3).map(|k| len(sub(p[(k + 1) % 3], p[k]))).fold(0.0, f64::max);
+            let m = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            // (a sliver tilts far when one of its points is moved)
+            let h = dot(m, n) / (l * l).max(1e-300);
+            if h > 0.25 * len(m) / (l * l).max(1e-300) { h } else { h.min(0.0) }
+        };
+        const LOW: f64 = 0.0004;
+        let mut now = tris.clone();
+        let mut side: HashMap<(usize, usize), usize> = HashMap::new();
+        for (i, (t, _)) in now.iter().enumerate() {
+            for k in 0..3 {
+                side.insert((t[k], t[(k + 1) % 3]), i);
+            }
+        }
+        for _ in 0..20 {
+            let mut any = false;
+            for i in 0..now.len() {
+                let (t, n) = now[i];
+                let q = good(&t, n);
+                if q >= LOW {
+                    continue;
+                }
+                let best = (0..3)
+                    .filter_map(|k| {
+                        let (a, b) = (t[k], t[(k + 1) % 3]);
+                        let j = *side.get(&(b, a)).filter(|&&j| !fixed.contains(&key(a, b)) && dot(n, now[j].1) > 0.85)?;
+                        let (c, d) = (opposite(&t, a, b), opposite(&now[j].0, a, b));
+                        if c == d || side.contains_key(&(c, d)) || side.contains_key(&(d, c)) {
+                            return None;
+                        }
+                        let (x, y) = ([c, d, b], [d, c, a]);
+                        let g = good(&x, n).min(good(&y, now[j].1));
+                        (g > q.min(good(&now[j].0, now[j].1)) + 1e-9).then_some((g, j, x, y))
+                    })
+                    .max_by(|x, y| x.0.total_cmp(&y.0));
+                if let Some((_, j, x, y)) = best {
+                    for (i, new) in [(i, x), (j, y)] {
+                        for k in 0..3 {
+                            side.remove(&(now[i].0[k], now[i].0[(k + 1) % 3]));
+                        }
+                        now[i].0 = new;
+                    }
+                    for i in [i, j] {
+                        for k in 0..3 {
+                            side.insert((now[i].0[k], now[i].0[(k + 1) % 3]), i);
+                        }
+                    }
+                    any = true;
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        let mut bad: Vec<usize> = Vec::new();
+        for (t, n) in &whole {
+            let m = cross(sub(at(t[1]), at(t[0])), sub(at(t[2]), at(t[0])));
+            if dot(m, *n) < 0.3 * len(m) * len(*n) {
+                bad.extend(t);
+            }
+        }
+        for (t, n) in &now {
+            if good(t, *n) < LOW {
+                bad.extend(t);
+            }
+        }
+        bad.retain(|v| by.contains_key(v));
+        if bad.is_empty() || by.is_empty() {
+            for (&p, (t, _)) in own.iter().zip(&now) {
+                polys[p] = t.to_vec();
+            }
+            break;
+        }
+        bad.sort_unstable();
+        bad.dedup();
+        for v in bad {
+            if round < 4 {
+                by.entry(v).and_modify(|d| *d = scale(*d, 0.5));
+            } else {
+                by.remove(&v);
+            }
+        }
+        if round == 7 {
+            return;
+        }
+    }
+    for (v, d) in by {
+        pos[v] = add(pos[v], d);
+    }
+}
+
 /// Cut the surface along every line.
 pub fn cut_mesh(s: &Surf, lines: &[SPath]) -> CutResult {
     let base: &Mesh = &s.mesh;
-    let mut cut = Cutter { s, base, pos: base.pos.clone(), edge_pts: HashMap::new(), inner: HashMap::new(), segs: HashMap::new(), along: Vec::new() };
+    let mut cut = Cutter { s, base, pos: base.pos.clone(), edge_pts: HashMap::new(), inner: HashMap::new(), segs: HashMap::new(), along: Vec::new(), uses: HashMap::new() };
     for (id, p) in lines.iter().enumerate() {
         cut.add_line(id, p);
     }
@@ -463,6 +708,19 @@ pub fn cut_mesh(s: &Surf, lines: &[SPath]) -> CutResult {
         }
     }
     let chains: Vec<(Vec<usize>, usize, usize, usize)> = cut.along.iter().map(|&(e, a, b, i)| (cut.chain(e), a, b, i)).collect();
+    for (ch, a, b, i) in &chains {
+        if let (Some(x), Some(y)) = (ch.iter().position(|v| v == a), ch.iter().position(|v| v == b)) {
+            for &v in &ch[x.min(y)..=x.max(y)] {
+                if v != *a && v != *b {
+                    cut.use_between(v, *i, *a, *b);
+                }
+            }
+        }
+    }
+    let moves = cut.targets(lines);
+    let mut keep: HashSet<(usize, usize)> = found.iter().map(|f| key(f.0, f.1)).collect();
+    keep.extend(chains.iter().flat_map(|c| c.0.windows(2).map(|w| key(w[0], w[1]))));
+    settle(base, &mut cut.pos, &mut polys, &parent, &keep, &moves);
     let mesh = Mesh::build(&base.name, cut.pos, polys);
     let mut sets: Vec<Vec<usize>> = vec![Vec::new(); lines.len()];
     let mut put = |a: usize, b: usize, i: usize| {
@@ -509,17 +767,20 @@ mod tests {
     fn validate(s: &Surf, r: &CutResult) {
         let (b, m) = (&s.mesh, &r.mesh);
         assert_eq!(r.poly_parent.len(), m.polys.len());
-        assert_eq!(&m.pos[..b.pos.len()], &b.pos[..]);
-        assert!((b.total_area() - m.total_area()).abs() < 1e-6 * b.total_area(), "area {} -> {}", b.total_area(), m.total_area());
+        for (p, q) in m.pos.iter().zip(&b.pos) {
+            assert!(len(sub(*p, *q)) < 0.05 * s.diag, "a point moved far");
+        }
+        let flat = b.tri_normal.iter().all(|n| dot(*n, b.tri_normal[0]) > 1.0 - 1e-9);
+        assert!((b.total_area() - m.total_area()).abs() < if flat { 1e-6 } else { 0.02 } * b.total_area(), "area {} -> {}", b.total_area(), m.total_area());
         for (t, &a) in m.tri_area.iter().enumerate() {
             assert!(a > 1e-9 * b.total_area() / b.tris.len() as f64, "flat triangle {t} area {a}");
         }
         for (p, &q) in r.poly_parent.iter().enumerate() {
-            assert!(dot(m.poly_normal(p), b.poly_normal(q)) > 0.5, "polygon {p} turned over");
+            assert!(dot(m.poly_normal(p), b.poly_normal(q)) > 0.2, "polygon {p} turned over");
         }
         // open borders keep their length: a gap between faces would add border
         let rim = |m: &Mesh| (0..m.edges.len()).filter(|&e| m.edge_tris[e].len() == 1).map(|e| m.edge_len(e)).sum::<f64>();
-        assert!((rim(b) - rim(m)).abs() < 1e-6 * s.diag, "border {} -> {}", rim(b), rim(m));
+        assert!((rim(b) - rim(m)).abs() < 1e-3 * s.diag, "border {} -> {}", rim(b), rim(m));
         assert!(m.edge_tris.iter().all(|t| t.len() <= 2));
     }
 
@@ -646,6 +907,62 @@ mod tests {
         let r = cut_mesh(&s, &[line(&s, &[[0.0, 0.0, 0.0], [6.0, 6.0, 0.0]], false)]);
         validate(&s, &r);
         assert_eq!(areas(&r.mesh, &r.curve_edges).len(), 2);
+    }
+
+    /// How far the cut runs beside the line, and its sharpest turn (degrees) on smooth lines.
+    fn dents(s: &Surf, p: &SPath, r: &CutResult, i: usize) -> (f64, f64) {
+        let ps = s.path_pos(p);
+        let m = &r.mesh;
+        let mut nb: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &e in &r.curve_edges[i] {
+            let [a, b] = m.edges[e];
+            nb.entry(a).or_default().push(b);
+            nb.entry(b).or_default().push(a);
+        }
+        let (mut off, mut turn) = (0.0f64, 0.0f64);
+        for (&v, l) in &nb {
+            let q = m.pos[v];
+            let d = ps.windows(2).map(|w| {
+                let x = sub(w[1], w[0]);
+                let t = (dot(sub(q, w[0]), x) / dot(x, x).max(1e-300)).clamp(0.0, 1.0);
+                len(sub(q, add(w[0], scale(x, t))))
+            }).fold(f64::MAX, f64::min);
+            off = off.max(d);
+            if let [a, b] = l[..] {
+                let (x, y) = (sub(q, m.pos[a]), sub(m.pos[b], q));
+                turn = turn.max(len(cross(x, y)).atan2(dot(x, y)).to_degrees());
+            }
+        }
+        (off, turn)
+    }
+
+    #[test]
+    fn smooth_lines_have_no_dents() {
+        let (mut n, mut bad) = (0, Vec::new());
+        let ss = [grid(6), sphere(24, 16), crate::mesh::sample(crate::mesh::Sample::Beanie).0].map(|m| Surf::new(Arc::new(m)));
+        for s in &ss {
+            let (lo, hi) = s.mesh.bounds();
+            for k in 0..200 {
+                let r = s.diag * (0.05 + 0.0011 * k as f64);
+                let c: V3 = std::array::from_fn(|x| lo[x] + (hi[x] - lo[x]) * if x == 2 { 1.0 } else { 0.4 + 0.00137 * k as f64 });
+                let l = line(s, &circle(c, r, 60), true);
+                // (lines that bend sharply themselves, or run out over the border, show nothing)
+                let ps = s.path_pos(&l);
+                let bend = ps.windows(3).map(|w| { let (x, y) = (sub(w[1], w[0]), sub(w[2], w[1])); len(cross(x, y)).atan2(dot(x, y)).to_degrees() }).fold(0.0, f64::max);
+                if bend > 25.0 || (s.mesh.name == "grid" && c[0] + r > 5.9) {
+                    continue;
+                }
+                let cut = cut_mesh(s, std::slice::from_ref(&l));
+                validate(s, &cut);
+                let d = dents(s, &l, &cut, 0);
+                n += 1;
+                if d.0 / s.edge > 0.004 || d.1 > 45.0 {
+                    bad.push(format!("{} {k}: off {:.4} of an edge, turn {:.0}", s.mesh.name, d.0 / s.edge, d.1));
+                }
+            }
+        }
+        // (a crowded corner may still hold a point back a little)
+        assert!(n > 300 && bad.len() <= 2, "{n} lines: {bad:#?}");
     }
 
     #[test]

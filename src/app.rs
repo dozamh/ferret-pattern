@@ -1,7 +1,9 @@
 //! The window: Blender-style top bar, tool shelf (T), sidebar (N), a 3D viewport for cutting
 //! seams and a real-space pattern editor showing the pieces on the fabric.
 
+mod avatar;
 mod editors;
+mod link;
 mod print_preview;
 mod capture;
 mod curves;
@@ -86,6 +88,8 @@ enum After {
     New,
     Open(std::path::PathBuf),
     Sample(Sample),
+    /// the garment that waits in `arrived`, as a project of its own
+    Arrived,
     Quit,
 }
 
@@ -104,6 +108,8 @@ struct Snapshot {
     islands: Vec<Island>,
     unfolded: bool,
     fabrics: Vec<Fabric>,
+    fit: Option<Arc<crate::fit::Fit>>,
+    photos: Vec<Arc<crate::scan::Photo>>,
 }
 
 /// A subdivision running in the background: the levels it made, and the model it started from.
@@ -344,7 +350,19 @@ pub struct App {
     project_path: Option<std::path::PathBuf>,
     pub shot: Option<Shot>,
     /// the Ferret Capture window opened from here
-    capture: Option<capture::Link>,
+    capture: Option<link::Link>,
+    /// the photos that window had last, as far as known here (photo, its notes)
+    capture_has: Vec<(String, String)>,
+    /// the photos behind the pieces from photos, to change them in Capture again
+    photos: Vec<Arc<crate::scan::Photo>>,
+    /// and the Ferret Fit window
+    avatar: Option<link::Link>,
+    /// the garment from Ferret Fit in this project, as it arrived
+    fit: Option<Arc<crate::fit::Fit>>,
+    /// another one that waits for an answer: what to do with it
+    arrived: Option<Box<avatar::Arrived>>,
+    /// the Ferret Fit project that window had last, as far as known here
+    avatar_doc: String,
     /// the work as it was last saved or opened
     saved: u64,
     /// the question about unsaved work is up; what follows it
@@ -352,6 +370,8 @@ pub struct App {
     /// waiting for Ferret Capture to close before this window does
     quitting: Option<std::time::Instant>,
     quit_ok: bool,
+    /// the window was closed while it was minimized
+    close_asked: bool,
     /// scripted input (--play)
     play: Option<play::Play>,
 }
@@ -540,10 +560,17 @@ impl App {
             project_path: None,
             shot,
             capture: None,
+            avatar: None,
+            fit: None,
+            arrived: None,
+            avatar_doc: String::new(),
+            capture_has: Vec::new(),
+            photos: Vec::new(),
             saved: 0,
             ask: None,
             quitting: None,
             quit_ok: false,
+            close_asked: false,
             play: None,
         };
         app.set_mesh(app.mesh.clone(), seam_list);
@@ -554,6 +581,12 @@ impl App {
         app.play = arg("--play").and_then(|p| play::Play::load(&p));
         if let Some(p) = arg("--open") {
             app.open_path(std::path::Path::new(&p));
+        }
+        if let Some(d) = arg("--avatar-from") {
+            app.avatar = Some(link::Link::joined(avatar::NAME, d.into()));
+        }
+        if let Some(d) = arg("--capture-from") {
+            app.capture = Some(link::Link::joined(capture::NAME, d.into()));
         }
         if let Some(n) = arg("--sync-subd").and_then(|v| v.parse::<usize>().ok()) {
             for _ in 0..n {
@@ -678,6 +711,7 @@ impl App {
         self.mesh = mesh.clone();
         self.seams = vec![false; mesh.edges.len()];
         self.subd_stack.clear();
+        self.fit = None;
         self.cs = Default::default();
         self.cs.poly_base = (0..mesh.polys.len()).collect();
         self.set_base(mesh);
@@ -926,6 +960,10 @@ impl App {
         // curves sit on the uncut model by triangle and weights: scaling keeps them in place
         let base = Arc::new(self.surf.mesh.scaled(s, c));
         self.set_base(base);
+        if let Some(f) = self.fit.as_mut() {
+            let f = Arc::make_mut(f);
+            f.mesh = Arc::new(f.mesh.scaled(s, c));
+        }
         for h in self.cs.curves.iter_mut().flat_map(|c| c.handles.iter_mut()) {
             if let Some((a, b)) = h.set.as_mut() {
                 for k in 0..3 {
@@ -956,6 +994,8 @@ impl App {
             islands: self.islands.clone(),
             unfolded: self.unfolded,
             fabrics: self.fabrics.clone(),
+            fit: self.fit.clone(),
+            photos: self.photos.clone(),
         }
     }
 
@@ -989,6 +1029,8 @@ impl App {
         self.mesh = s.mesh;
         self.subd_stack = s.subd;
         self.cs = s.cs;
+        self.fit = s.fit;
+        self.photos = s.photos;
         if let Some(b) = self.cs.base.clone().filter(|b| !Arc::ptr_eq(b, &self.surf.mesh)) {
             self.set_base(b);
         }
@@ -999,6 +1041,8 @@ impl App {
             self.fabrics = s.fabrics;
         }
         self.isl_sel = vec![false; self.islands.len()];
+        // the places of the pieces belong to those fabrics, not to the canvases shown until now
+        self.canvases.clear();
         self.sync_scale_target();
         self.curves_restored();
         self.after_islands_changed();
@@ -1728,6 +1772,7 @@ impl App {
 
     // ------------------------------------------------------------ unsaved work
 
+    /// Everything in the project file but the pictures.
     fn project_text(&self) -> String {
         let mut text = io::save_project(
             &self.mesh,
@@ -1740,6 +1785,10 @@ impl App {
             &self.fabrics,
         );
         text.push_str(&crate::drawn::save_text(&self.cs));
+        if let Some(f) = &self.fit {
+            text.push_str(&crate::fit::save_text(f, &self.surf.mesh));
+        }
+        text.push_str(&crate::scan::save_photos(self.used_photos()));
         text
     }
 
@@ -1778,6 +1827,7 @@ impl App {
                 let (m, seams) = mesh::sample(s);
                 self.set_mesh(Arc::new(m), seams);
             }
+            After::Arrived => self.open_arrived(),
             After::Quit => self.quit_ok = true,
         }
     }
@@ -1785,6 +1835,7 @@ impl App {
     /// An empty project: no model, no pieces, one plain fabric. Printer settings stay.
     fn new_project(&mut self) {
         self.islands.clear();
+        self.photos.clear();
         self.fabrics = vec![Fabric::new("Main fabric", PALETTE[11], 1.0)];
         self.fab_open = None;
         self.canvases.clear();
@@ -1793,7 +1844,7 @@ impl App {
         self.popup = None;
         self.set_mesh(Arc::new(Mesh::build("No model", Vec::new(), Vec::new())), Vec::new());
         self.set_tool(Tool::Select);
-        self.message = "New project · File ▸ Open a model, or Capture ▸ From photos".into();
+        self.message = "New project · File ▸ Open a model, Capture ▸ From photos, or Avatar ▸ From measurements".into();
         self.mark_saved();
     }
 
@@ -1806,7 +1857,7 @@ impl App {
         };
         let before = match &next {
             After::New => "starting a new project",
-            After::Open(_) | After::Sample(_) => "opening something else",
+            After::Open(_) | After::Sample(_) | After::Arrived => "opening something else",
             After::Quit => "closing",
         };
         let (mut save, mut drop, mut cancel) = (false, false, false);
@@ -1841,15 +1892,16 @@ impl App {
         }
     }
 
-    /// Closing the window: Ferret Capture goes first (it may still send pieces), then unsaved
+    /// Closing the window: the windows opened from here go first (they may still send), then unsaved
     /// work here is asked about, then the window closes.
     fn poll_quit(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_ok {
-            if self.capture_open() {
+        let asked = std::mem::take(&mut self.close_asked);
+        if (asked || ctx.input(|i| i.viewport().close_requested())) && !self.quit_ok {
+            if self.window_open().is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if self.quitting.is_none() {
                     self.quitting = Some(std::time::Instant::now());
-                    self.ask_capture_to_close();
+                    self.ask_windows_to_close();
                 }
             } else if self.unsaved() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1859,31 +1911,33 @@ impl App {
             }
         }
         if let Some(since) = self.quitting {
-            if self.capture_stays() {
+            let open = self.window_open();
+            if let Some(name) = self.window_stays() {
                 self.quitting = None;
-                self.message = "Still open: you went on working in Ferret Capture".into();
-            } else if !self.capture_open() {
+                self.never_mind_windows();
+                self.message = format!("Still open: you went on working in {name}");
+            } else if open.is_none() {
                 self.quitting = None;
                 self.leave_for(After::Quit);
-            } else if since.elapsed().as_millis() > 1500 {
-                // still there after a moment: it is asking about unsaved photo work
+            } else if let Some(name) = open.filter(|_| since.elapsed().as_millis() > 1500) {
+                // still there after a moment: it is asking about its unsaved work
                 let mut stay = false;
-                egui::Modal::new(egui::Id::unique("wait_capture")).show(ctx, |ui| {
+                egui::Modal::new(egui::Id::unique("wait_window")).show(ctx, |ui| {
                     ui.set_width(340.0);
-                    ui.label(egui::RichText::new("Closing Ferret Capture first").size(15.0).strong());
+                    ui.label(egui::RichText::new(format!("Closing {name} first")).size(15.0).strong());
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("It has photo work that is not saved or sent. Answer in its window, then Ferret Pattern closes too.").color(Color32::from_gray(180)));
+                    ui.label(egui::RichText::new("It has work that is not saved or sent. Answer in its window, then Ferret Pattern closes too.").color(Color32::from_gray(180)));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new("Show Ferret Capture").fill(C_BLUE).min_size(Vec2::new(90.0, 26.0))).clicked() {
-                            self.open_capture();
+                        if ui.add(egui::Button::new(format!("Show {name}")).fill(C_BLUE).min_size(Vec2::new(90.0, 26.0))).clicked() {
+                            self.show_window();
                         }
                         stay = ui.add(egui::Button::new("Cancel").min_size(Vec2::new(90.0, 26.0))).clicked();
                     });
                 });
                 if stay {
                     self.quitting = None;
-                    self.never_mind_capture();
+                    self.never_mind_windows();
                 }
             }
         }
@@ -1905,39 +1959,11 @@ impl App {
         if ext == "fpat" || ext == "pfold" {
             match io::load_project(&String::from_utf8_lossy(&bytes)) {
                 Ok(p) => {
-                    self.reset_model(Arc::new(p.mesh));
-                    self.model_unit = p.model_unit;
-                    self.unit = p.unit;
-                    self.fabric = p.fabric;
-                    self.fabrics = p.fabrics;
-                    self.flat = p.flat;
-                    self.seams = p.seams;
-                    self.seams.resize(self.mesh.edges.len(), false);
-                    let (cs, again) = crate::drawn::load_text(&String::from_utf8_lossy(&bytes), &self.mesh, &self.seams, &self.mesh.name);
-                    self.cs = cs;
-                    if let Some(b) = self.cs.base.clone() {
-                        self.set_base(b);
-                    }
-                    let (lo, hi) = self.mesh.bounds();
-                    self.cam.frame(lo, hi);
-                    match p.islands {
-                        Some(isl) => {
-                            self.unfolded = isl.iter().any(|i| i.scan.is_none());
-                            self.islands = isl;
-                        }
-                        None => {
-                            self.islands.clear();
-                            self.unfolded = false;
-                        }
-                    }
-                    self.isl_sel = vec![false; self.islands.len()];
-                    self.curves_restored();
-                    self.after_islands_changed();
-                    if again || (!self.unfolded && self.live_unwrap) {
-                        // an older file: its seams along mesh edges are curves now
-                        self.recut(None);
-                    }
-                    self.frame_uv_pending = true;
+                    let text = String::from_utf8_lossy(&bytes);
+                    let (cs, again) = crate::drawn::load_text(&text, &p.mesh, &p.seams, &p.mesh.name);
+                    let fit = cs.base.as_ref().and_then(|b| crate::fit::load_text(&text, b)).map(Arc::new);
+                    self.show_project(p, cs, again, fit);
+                    self.photos = crate::scan::load_photos(&text);
                     self.project_path = Some(path.to_path_buf());
                     self.message = format!("Opened project {}", path.display());
                     self.mark_saved();
@@ -1965,6 +1991,38 @@ impl App {
         }
     }
 
+    /// Show a project that was read. `again`: its lines have to be cut again.
+    fn show_project(&mut self, p: io::ProjectData, cs: crate::drawn::CurveState, again: bool, fit: Option<Arc<crate::fit::Fit>>) {
+        self.reset_model(Arc::new(p.mesh));
+        self.model_unit = p.model_unit;
+        self.unit = p.unit;
+        self.fabric = p.fabric;
+        self.fabrics = p.fabrics;
+        self.flat = p.flat;
+        self.seams = p.seams;
+        self.seams.resize(self.mesh.edges.len(), false);
+        self.cs = cs;
+        self.fit = fit;
+        self.photos.clear();
+        if let Some(b) = self.cs.base.clone() {
+            self.set_base(b);
+        }
+        let (lo, hi) = self.mesh.bounds();
+        self.cam.frame(lo, hi);
+        // the places of the pieces belong to these fabrics, not to the canvases shown before
+        self.canvases.clear();
+        self.islands = p.islands.unwrap_or_default();
+        self.unfolded = self.islands.iter().any(|i| i.scan.is_none());
+        self.isl_sel = vec![false; self.islands.len()];
+        self.curves_restored();
+        self.after_islands_changed();
+        if again || (!self.unfolded && self.live_unwrap) {
+            // an older file: its seams along mesh edges are curves now
+            self.recut(None);
+        }
+        self.frame_uv_pending = true;
+    }
+
     fn save_project(&mut self, save_as: bool) {
         let path = match (&self.project_path, save_as) {
             (Some(p), false) => p.clone(),
@@ -1979,7 +2037,15 @@ impl App {
                 p
             }
         };
-        match std::fs::write(&path, self.project_text()) {
+        // written beside it first, so that a full disk never costs the version before
+        let text = self.project_text() + &crate::scan::save_images(self.used_photos());
+        let mut half = path.clone().into_os_string();
+        half.push(".part");
+        let done = std::fs::write(&half, text).and_then(|_| std::fs::rename(&half, &path));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&half);
+        }
+        match done {
             Ok(_) => {
                 self.mark_saved();
                 self.message = format!("Saved project {}", path.display());
@@ -2393,6 +2459,10 @@ impl eframe::App for App {
         self.play_step(ctx, raw);
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.look_while_hidden(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_keys(&ctx);
@@ -2436,8 +2506,10 @@ impl eframe::App for App {
         self.poll_bg_subd(&ctx);
         self.poll_pack(&ctx);
         self.poll_capture(&ctx);
+        self.poll_avatar(&ctx);
         self.poll_quit(&ctx);
         self.ask_window(&ctx);
+        self.arrived_window(&ctx);
         self.calibrate_window(&ctx);
         self.screenshot_step(&ctx);
     }
@@ -2629,13 +2701,8 @@ impl App {
                 ui.checkbox(&mut self.live_unwrap, "Unwrap by itself while I draw");
                 self.openings_ui(ui);
             });
-            ui.menu_button("Capture", |ui| {
-                if ui.button("From photos…").on_hover_text("Opens Ferret Capture in its own window: photograph paper pieces, check their outlines and marks, and send them to the 2D view").clicked() {
-                    ui.close();
-                    self.open_capture();
-                }
-                ui.label(egui::RichText::new("Photographed pieces come in at their real size,\nwith their arrows and marks, without a 3D model").small().weak());
-            });
+            ui.menu_button("Capture", |ui| self.capture_menu(ui));
+            ui.menu_button("Avatar", |ui| self.avatar_menu(ui));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("unit_top").selected_text(self.unit.label()).width(56.0).show_ui(ui, |ui| {
                     for u in Unit::ALL {
@@ -3549,7 +3616,7 @@ impl App {
         Self::section(ui, "Pieces");
         if self.islands.is_empty() {
             ui.label(if self.mesh.polys.is_empty() {
-                "No pieces yet: open a model, or bring in paper pieces with Capture."
+                "No pieces yet: open a model, or bring in paper pieces with Capture or a garment with Avatar."
             } else if self.shut > 0 {
                 "No pieces yet: this model is closed all around. Draw a first line on it."
             } else {
@@ -3644,7 +3711,7 @@ impl App {
                     if selected {
                         ui.horizontal(|ui| {
                             ui.label("Grain direction");
-                            let mut deg = cur_deg;
+                            let mut deg = cur_deg + 0.0;
                             let r = ui.add(egui::DragValue::new(&mut deg).speed(1.0).suffix("°").max_decimals(1));
                             if r.changed() {
                                 act = Some(Act::Dir(i, Some(deg), r.drag_started() || !r.dragged()));

@@ -25,7 +25,7 @@ for kind in ['svg','dxf','json']:
     text=e.export_data(w.shapes,kind)
     if kind=='svg':
         svg=ET.fromstring(text)
-        assert svg.get('width').endswith('mm') and len(svg[0])==4
+        assert svg.get('width').endswith('mm') and len([p for p in svg[0] if p.get('id','').startswith('piece-')])==4
     if kind=='dxf':assert text.count('LWPOLYLINE')==4
     if kind=='json':assert json.loads(text)['outlines']==w.shapes
 def click(xy,button=Qt.LeftButton):

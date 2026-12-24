@@ -6,7 +6,7 @@
 
 <p align="center">Unfold 3D models into true-size sewing patterns for fabric.</p>
 
-![Ferret Pattern: the model on the left, its pattern laid on the fabric on the right](docs/screenshot.png)
+![Ferret Pattern: a fursuit on the left, its pattern packed on the fabrics on the right](docs/screenshot.png)
 
 Ferret Pattern takes a 3D model (OBJ, FBX or STL), lets you cut seams on it, and
 flattens every piece at its real size so it can be printed or traced and cut from fabric.
@@ -39,7 +39,10 @@ Navigation and editing follow Blender's habits, so it should feel familiar if yo
   *Don't cut here* keeps a line as a guide on the pieces and in the exports.
 - **Pieces from photos**: photograph paper patterns next to a size reference and send them, at
   true size and with their arrows and match marks, straight to the 2D view to plan how much
-  fabric they need. No 3D model needed (Windows; see below).
+  fabric they need. No 3D model needed. Go back to the photos and change them at any time, and
+  your work here is kept (Windows; see below).
+- **Garments from measurements**: dress a client's avatar in Ferret Fit and send the garment and
+  its filling here, already cut into pieces. Change it there later, and your work here is kept.
 - **Fabrics**: every fabric has its colour, seam allowance, selvage margin, notes and its own canvas
   in meters, yards, an exact piece of fabric you own, or printer paper.
 - **Layout**: tight packing (all fabrics, or one with its *Pack* button): pieces lie in each
@@ -113,9 +116,17 @@ cargo run --release -- --sample tote      # also: beanie, sleeve, pillow
 
 **Capture ▸ From photos…** opens Ferret Capture in its own window. Open or drop your photos,
 calibrate them (it explains how), check the outlines and the arrows and ticks it found, then
-press **Send to Ferret Pattern**. The pieces are packed on the fabric, each turned so that its
-arrow runs up the fabric. Send again after a change: pieces you already placed are updated
-where they lie. If the paper outline already has its seam allowance, tick **Outline is the cut
+press **Send to Ferret Pattern**. Every arrow and tick it found goes along, so remove wrong ones
+there. The pieces are packed on the fabric, each turned so that its arrow runs up the fabric.
+
+To change something later, choose **Capture ▸ Change the photo…**, **Change in Capture…** in the
+Pieces tab, or right click a piece. The photos open in Ferret Capture as you left them, also from
+a saved project. Send again, and the pieces are updated here: they keep their place, name,
+fabric, colour, pin and a direction you set by hand. Pieces you removed here stay away
+(**Capture ▸ Bring back** returns them), and Ctrl Z undoes an update. For this a project file
+holds a copy of its photos: it is larger, and whoever gets the file can see them.
+
+If the paper outline already has its seam allowance, tick **Outline is the cut
 line** in the Pieces tab.
 
 Closing Ferret Pattern closes Ferret Capture too. If it has work that you did not send or save,
@@ -131,13 +142,51 @@ python -m pip install -r requirements.txt
 ```
 
 This makes `capture/Ferret Capture`. To hand the app to someone, put that folder beside
-`ferret-pattern.exe`. A JSON exported from Capture opens with **File ▸ Open** too.
+`ferret-pattern.exe`. A JSON exported from Capture opens with **File ▸ Open** too, but without
+the photos. Ferret Capture started on its own opens Ferret Pattern when you send.
+
+## Garments from measurements
+
+**Avatar ▸ From measurements…** opens Ferret Fit in its own window. Type a client's measurements,
+dress the avatar, and send the outfit from the **Export** tab (**Send to Ferret Pattern…**). The
+garment and its filling come in as 3D models, cut into named pieces that lie on new fabrics with
+the colors they have in Ferret Fit. Parts of the filling that are made to be 3D printed come as
+3D shapes only.
+
+**Avatar ▸ Change …'s outfit…** opens the same outfit in Ferret Fit again, also from a saved
+project. Change it there and send it again:
+
+- What you did not touch follows Ferret Fit: shapes, colors, new and removed pieces, the layout.
+- What you changed stays: names, fabrics and allowances, grain, flipped, pinned and moved pieces,
+  relief and marking seams, seams you took out.
+- Lines you drew or reshaped are moved onto the new shape, to the same place of the same piece.
+  When that piece is gone, the line goes too, and a message says how many.
+- Pieces that changed shape and no longer fit where they lay move to the nearest free spot.
+- Subdividing and resizing of the model start over: the outfit comes in as Ferret Fit made it.
+
+Ctrl Z takes the whole update back. The project file then also holds the client's measurements,
+so that it can be opened in Ferret Fit again. Keep that in mind before you pass the file on.
+
+With another model open it asks first: add the outfit behind it, open it as a new project, or not
+now. Closing Ferret Pattern closes Ferret Fit too, after asking about work you did not send.
+
+The window is a separate program in [avatar](avatar). Build it once:
+
+```powershell
+avatar/build.ps1
+```
+
+This makes `avatar/Ferret Fit`. To hand the app to someone, put that folder beside
+`ferret-pattern.exe`.
 
 ## Tests
 
 ```sh
 cargo test
 ```
+
+In `avatar`: `cargo test` too. With `FIT_SENDS=folder` its tests write real outfits there, and the
+tests here try them when the same variable is set.
 
 In `capture`: `python tests.py`, `test_auto.py`, `test_batch.py`, `test_marks.py`, `test_link.py`.
 

@@ -40,7 +40,8 @@ w.new(e.demo(),'Demo');w.tabs.setCurrentIndex(2);app.processEvents()
 assert w.mark_mode()
 print('demo arrows',[(i,m['points']) for (i,j),m in w.iter_marks() if m['kind']=='fur'])
 assert sum(m['kind']=='fur' for _,m in w.iter_marks())==4
-assert not any('marks' in piece for piece in json.loads(e.export_data(w.shapes,'json'))['outlines'])
+# nobody checked them yet, and still they all go along
+assert sum(m['kind']=='fur' and not m['accepted'] for piece in json.loads(e.export_data(w.shapes,'json'))['outlines'] for m in piece.get('marks',[]))==4
 w.mark_list.setCurrentRow(0)
 old=w.current_mark()['points'][:];w.reverse_btn.click()
 assert w.current_mark()['points']==old[::-1] and w.current_mark()['accepted']
@@ -75,11 +76,13 @@ with tempfile.TemporaryDirectory() as td:
         if ext=='json':
             allpieces=json.loads(text)['outlines']
             marks=[m for s in allpieces for m in s.get('marks',[])]
-            assert len(marks)==(3 if len(sys.argv)>1 else 2)
+            assert len(marks)==sum(len(s.get('marks',[])) for p in w.photos for s in p.data['pieces'])>=5
             p=next(p for p in allpieces if any(m.get('label')=='A1' for m in p.get('marks',[])))
             orig=w.shapes[1]
-            assert np.allclose(np.subtract(p['marks'][-1]['points'][0],p['points'][0]),
-                               np.subtract(orig['marks'][-1]['points'][0],orig['points'][0]))
+            # (another photo beside it moves a piece and its marks together)
+            last=lambda q:next(m for m in q['marks'] if m.get('label')=='A1')
+            assert np.allclose(np.subtract(last(p)['points'][0],p['points'][0]),
+                               np.subtract(last(orig)['points'][0],orig['points'][0]))
     w.mark_action('photo')
     assert all(m['accepted'] for _,m in w.iter_marks())
     w.rescan();assert sum(m['accepted'] for _,m in w.iter_marks())==5

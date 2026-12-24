@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory() as d:
         text=path.read_text(encoding='utf-8')
         if ext=='svg':
             doc=ET.fromstring(text)
-            assert len(doc[0])==n and len(list(doc.iter('{http://www.w3.org/2000/svg}path')))==expected
+            assert len(doc[0])==n and len([p for p in doc.iter('{http://www.w3.org/2000/svg}path') if p.get('id').startswith('piece-')])==expected
             assert doc.get('width').endswith('mm')
         if ext=='dxf':
             assert text.count('LWPOLYLINE')==expected and 'PHOTO_02' in text

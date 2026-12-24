@@ -142,6 +142,8 @@ pub struct Fabric {
     pub last_yd: Option<(f64, f64)>,
     /// pile (fur) of the fabric, for the 3D preview
     pub pile: Pile,
+    /// from Ferret Fit: its name there, the same in every version ("" = made here)
+    pub fit: String,
 }
 
 impl Fabric {
@@ -168,6 +170,7 @@ impl Fabric {
             last_m: None,
             last_yd: None,
             pile: Pile::default(),
+            fit: String::new(),
         }
     }
     pub fn is_paper(&self) -> bool {
@@ -1273,13 +1276,34 @@ pub fn paper_joins(islands: &[Island], f: &FabricSettings, cv: &Canvas, k: usize
 
 /// Offset a closed loop outward (material on the left, so outward is the right side).
 /// Sharp outside corners are bevelled so the cut line never shoots far out. `ds[i]`: distance for
-/// the side from point i to the next one.
+/// the side from point i to the next one. Where the offset would run through itself, as in tight
+/// inside corners, notches and small dents, the loop it makes there is left out.
 pub fn offset_loop(pts: &[V2], ds: &[f64]) -> Vec<V2> {
     let n = pts.len();
     if n < 3 || ds.iter().all(|d| *d <= 0.0) {
         return pts.to_vec();
     }
-    let mut out = Vec::with_capacity(n + 8);
+    let side: Vec<f64> = (0..n).map(|i| (pts[(i + 1) % n][0] - pts[i][0]).hypot(pts[(i + 1) % n][1] - pts[i][1])).collect();
+    // direction from the place `r` back along the outline to the point, and on to the place `r` ahead
+    let reach = |i: usize, r: f64| {
+        let walk = |fwd: bool| {
+            let (mut left, mut k) = (r, i);
+            for _ in 0..n {
+                let j = if fwd { (k + 1) % n } else { (k + n - 1) % n };
+                let l = side[if fwd { k } else { j }];
+                if l >= left {
+                    let f = left / l;
+                    return [pts[k][0] + (pts[j][0] - pts[k][0]) * f, pts[k][1] + (pts[j][1] - pts[k][1]) * f];
+                }
+                left -= l;
+                k = j;
+            }
+            pts[k]
+        };
+        (right_normal(walk(false), pts[i]), right_normal(pts[i], walk(true)))
+    };
+    // the offset, and the point of the outline each of its points belongs to
+    let mut out: Vec<(V2, usize)> = Vec::with_capacity(n + 8);
     for i in 0..n {
         let p0 = pts[(i + n - 1) % n];
         let p1 = pts[i];
@@ -1287,15 +1311,17 @@ pub fn offset_loop(pts: &[V2], ds: &[f64]) -> Vec<V2> {
         let n0 = right_normal(p0, p1);
         let n1 = right_normal(p1, p2);
         let (d0, d) = (ds[(i + n - 1) % n].max(0.0), ds[i].max(0.0));
+        let short = side[(i + n - 1) % n].min(side[i]);
+        let mut put = |p: V2| out.push((p, i));
         if (d0 - d).abs() > 1e-9 {
             // the allowance changes here: where the two cut lines meet, or a step between them
             let det = n0[0] * n1[1] - n0[1] * n1[0];
             let x = [(d0 * n1[1] - d * n0[1]) / det, (n0[0] * d - n1[0] * d0) / det];
             if det.abs() > 0.3 && x[0].hypot(x[1]) < 1.6 * d0.max(d) {
-                out.push([p1[0] + x[0], p1[1] + x[1]]);
+                put([p1[0] + x[0], p1[1] + x[1]]);
             } else {
-                out.push([p1[0] + n0[0] * d0, p1[1] + n0[1] * d0]);
-                out.push([p1[0] + n1[0] * d, p1[1] + n1[1] * d]);
+                put([p1[0] + n0[0] * d0, p1[1] + n0[1] * d0]);
+                put([p1[0] + n1[0] * d, p1[1] + n1[1] * d]);
             }
             continue;
         }
@@ -1307,12 +1333,92 @@ pub fn offset_loop(pts: &[V2], ds: &[f64]) -> Vec<V2> {
             m = [m[0] / ml, m[1] / ml];
         }
         let cosv = m[0] * n1[0] + m[1] * n1[1];
-        if cosv < 0.7 {
+        let inside = n0[0] * n1[1] - n0[1] * n1[0] < 0.0;
+        // how far the corner of the offset moves along the sides
+        let back = d * (1.0 - cosv * cosv).max(0.0).sqrt() / cosv.max(1e-9);
+        let (a, b) = ([p1[0] + n0[0] * d, p1[1] + n0[1] * d], [p1[0] + n1[0] * d, p1[1] + n1[1] * d]);
+        if inside && (cosv < 0.7 || back > 0.5 * short) {
+            // by way of the point itself, so the loop this makes always lies inside the cut line
+            put(a);
+            put(p1);
+            put(b);
+        } else if cosv < 0.7 || (cosv < 0.985 && back > short && {
+            // a dent, not a corner: the outline runs on nearly straight a little further
+            let (u, v) = reach(i, 0.3 * d);
+            let turn = |x: V2, y: V2| (x[0] * y[1] - x[1] * y[0]).atan2(x[0] * y[0] + x[1] * y[1]);
+            turn(u, v) < 0.6 * turn(n0, n1)
+        }) {
             // bevel: two points, each at exactly d
-            out.push([p1[0] + n0[0] * d, p1[1] + n0[1] * d]);
-            out.push([p1[0] + n1[0] * d, p1[1] + n1[1] * d]);
+            put(a);
+            put(b);
         } else {
-            out.push([p1[0] + m[0] * d / cosv, p1[1] + m[1] * d / cosv]);
+            put([p1[0] + m[0] * d / cosv, p1[1] + m[1] * d / cosv]);
+        }
+    }
+    let most = ds.iter().copied().fold(0.0, f64::max);
+    let clean = without_loops(&without_loops(&out, pts, &side, most), pts, &side, most);
+    let clean: Vec<V2> = clean.into_iter().map(|p| p.0).collect();
+    // (nothing sensible is left of a hole narrower than its allowance)
+    if clean.len() < 3 || nest::signed_area(&clean) * nest::signed_area(pts) <= 0.0 {
+        return out.into_iter().map(|p| p.0).collect();
+    }
+    clean
+}
+
+/// Leave out the loops where an offset line runs through itself: small ones, and those in a notch
+/// of the outline, where the allowance of both sides fills it. Others stay: the open middle of a
+/// ring that nearly closes, or a piece that lies over itself. The result starts halfway along, so
+/// a second round finds what lies across the start.
+fn without_loops(line: &[(V2, usize)], pts: &[V2], side: &[f64], d: f64) -> Vec<(V2, usize)> {
+    let n = line.len();
+    let total: f64 = side.iter().sum();
+    let mut out: Vec<(V2, usize)> = Vec::with_capacity(n);
+    for k in 0..=n {
+        let q = line[(k + n / 2) % n];
+        let Some(&(mut from)) = out.last() else {
+            out.push(q);
+            continue;
+        };
+        // the way to q crosses what is there: go on from the crossing, nearest to `from` first
+        for _ in 0..n {
+            let (a, b) = (from.0, q.0);
+            let (lo, hi) = ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
+            let mut first: Option<(f64, usize, V2)> = None;
+            for i in 0..out.len().saturating_sub(2) {
+                let (c, e) = (out[i].0, out[i + 1].0);
+                if c[0].max(e[0]) < lo[0] || c[0].min(e[0]) > hi[0] || c[1].max(e[1]) < lo[1] || c[1].min(e[1]) > hi[1] {
+                    continue;
+                }
+                let (r, s) = ([b[0] - a[0], b[1] - a[1]], [e[0] - c[0], e[1] - c[1]]);
+                let det = r[0] * s[1] - r[1] * s[0];
+                if det.abs() < 1e-15 {
+                    continue;
+                }
+                let w = [c[0] - a[0], c[1] - a[1]];
+                let (t, u) = ((w[0] * s[1] - w[1] * s[0]) / det, (w[0] * r[1] - w[1] * r[0]) / det);
+                if t > 1e-9 && t < 1.0 - 1e-9 && u > -1e-12 && u < 1.0 + 1e-12 {
+                    let x = [a[0] + r[0] * t, a[1] + r[1] * t];
+                    let mut l: Vec<V2> = vec![x];
+                    l.extend(out[i + 1..].iter().map(|p| p.0));
+                    let area = nest::signed_area(&l);
+                    // the same part of the outline itself
+                    let (p, q) = (out[i + 1].1, from.1);
+                    let own: Vec<usize> = (0..=(q + pts.len() - p) % pts.len()).map(|k| (p + k) % pts.len()).collect();
+                    let arc: f64 = own[1..].iter().map(|&k| side[(k + pts.len() - 1) % pts.len()]).sum();
+                    let small = area.abs() < 2.0 * d * d && arc < 4.0 * d;
+                    let notch = || area > 0.0 && arc < 0.5 * total && nest::signed_area(&own.iter().map(|&k| pts[k]).collect::<Vec<_>>()) < 0.5 * area;
+                    if first.is_none_or(|f| t < f.0) && (small || notch()) {
+                        first = Some((t, i, x));
+                    }
+                }
+            }
+            let Some((_, i, x)) = first else { break };
+            out.truncate(i + 1);
+            from = (x, from.1);
+            out.push(from);
+        }
+        if k < n {
+            out.push(q);
         }
     }
     out
@@ -2333,6 +2439,68 @@ mod tests {
         let a = cut_loops(&p, &f);
         p.relief.clear();
         assert_eq!(a, cut_loops(&p, &f));
+    }
+
+    /// Whether a closed line runs through itself.
+    fn tangled(l: &[V2]) -> bool {
+        let n = l.len();
+        (0..n).any(|a| (a + 2..n).any(|b| (a > 0 || b + 1 < n) && seg_cross(l[a], l[a + 1], l[b], l[(b + 1) % n])))
+    }
+
+    #[test]
+    fn dents_and_tight_corners_do_not_tangle_the_cut_line() {
+        let dist = |q: V2, l: &[V2]| {
+            (0..l.len())
+                .map(|i| {
+                    let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                    let (x, w) = ([b[0] - a[0], b[1] - a[1]], [q[0] - a[0], q[1] - a[1]]);
+                    let t = ((x[0] * w[0] + x[1] * w[1]) / (x[0] * x[0] + x[1] * x[1]).max(1e-300)).clamp(0.0, 1.0);
+                    (w[0] - x[0] * t).hypot(w[1] - x[1] * t)
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        for round in 0..400 {
+            // a wavy outline with small dents, as in and out as they come
+            let (waves, deep, n) = (2.0 + (rnd() * 4.0).floor(), 0.25 * rnd(), 40 + (rnd() * 160.0) as usize);
+            let mut p: Vec<V2> = Vec::new();
+            for k in 0..n {
+                let t = k as f64 / n as f64 * std::f64::consts::TAU;
+                let r = 12.0 * (1.0 + deep * (waves * t).sin());
+                let q = [r * t.cos(), r * t.sin()];
+                p.push(q);
+                if rnd() < 0.08 {
+                    let (a, r2) = (t + 0.004, r + 0.1 * (rnd() - 0.5));
+                    p.push([r2 * a.cos(), r2 * a.sin()]);
+                    p.push([r * (a + 0.004).cos(), r * (a + 0.004).sin()]);
+                }
+            }
+            let d = 0.3 + 1.2 * rnd();
+            let c = offset_loop(&p, &vec![d; p.len()]);
+            assert!(!tangled(&c), "round {round}");
+            let (lo, hi) = c.iter().map(|q| dist(*q, &p)).fold((f64::MAX, 0.0f64), |s, x| (s.0.min(x), s.1.max(x)));
+            assert!(lo > 0.6 * d && hi < 1.44 * d, "round {round}: {lo} {hi} for {d}");
+        }
+        // a dart: the cut line turns back before its walls meet
+        let p = [[0.0, 0.0], [9.0, 0.0], [10.0, 8.0], [11.0, 0.0], [20.0, 0.0], [20.0, 12.0], [0.0, 12.0]];
+        let c = offset_loop(&p, &[0.5; 7]);
+        assert!(!tangled(&c) && c.iter().any(|q| (q[0] - 10.0).abs() < 1e-9 && q[1] > 3.0), "{c:?}");
+        // corners stay sharp, also between finely divided sides
+        let mut p: Vec<V2> = Vec::new();
+        for (a, b) in [([0.0, 0.0], [10.0, 0.0]), ([10.0, 0.0], [10.0, 6.0]), ([10.0, 6.0], [0.0, 6.0]), ([0.0, 6.0], [0.0, 0.0])] {
+            p.extend((0..50).map(|k| [a[0] + (b[0] - a[0]) * k as f64 / 50.0, a[1] + (b[1] - a[1]) * k as f64 / 50.0f64]));
+        }
+        let c = offset_loop(&p, &[1.0; 200]);
+        assert!((nest::signed_area(&c) - 96.0).abs() < 1e-9);
+        // a ring that nearly closes keeps its middle
+        let mut p: Vec<V2> = (0..=60).map(|k| k as f64 / 60.0 * 6.1).map(|a| [10.0 * a.cos(), 10.0 * a.sin()]).collect();
+        p.extend((0..=60).rev().map(|k| k as f64 / 60.0 * 6.1).map(|a: f64| [6.0 * a.cos(), 6.0 * a.sin()]));
+        let c = offset_loop(&p, &vec![1.0; p.len()]);
+        assert!(c.iter().any(|q| q[0].hypot(q[1]) < 5.1), "{c:?}");
     }
 
     #[test]

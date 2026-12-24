@@ -2,7 +2,7 @@
 //! and editing without a person at the mouse. One action per line:
 //!
 //!   wait N · await message · click X Y · dbl X Y · right X Y · move X Y · drag X Y X Y ... · hold X Y X Y ...
-//!   release · mods ctrl+shift+alt · key K · shot file.png · log text · view YAW PITCH · open file · close (asks) · quit
+//!   wheel X Y NOTCHES (up: closer) · release · mods ctrl+shift+alt · key K · shot file.png · log text · view YAW PITCH · open file · close (asks) · quit
 
 use super::*;
 use egui::{Event, Modifiers, PointerButton};
@@ -21,6 +21,7 @@ enum Step {
     Await(String, Option<std::time::Instant>),
     Move(Pos2),
     Button(PointerButton, bool),
+    Wheel(f32),
     Key(Key),
     Mods(Modifiers),
     Shot(std::path::PathBuf),
@@ -69,6 +70,10 @@ impl Play {
                     if cmd == "drag" {
                         steps.push_back(Step::Button(PointerButton::Primary, false));
                     }
+                }
+                "wheel" if n.len() == 3 => {
+                    steps.push_back(Step::Move(pts[0]));
+                    (0..n[2].abs() as usize).for_each(|_| steps.extend([Step::Wheel(n[2].signum()), Step::Wait, Step::Wait]));
                 }
                 "release" => steps.push_back(Step::Button(PointerButton::Primary, false)),
                 "mods" => {
@@ -121,6 +126,7 @@ impl App {
                     raw.events.push(Event::PointerMoved(p));
                 }
                 Step::Button(button, pressed) => raw.events.push(Event::PointerButton { pos: pl.at, button, pressed, modifiers: pl.mods }),
+                Step::Wheel(y) => raw.events.push(Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, y), modifiers: pl.mods, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel }),
                 Step::Key(key) => {
                     for pressed in [true, false] {
                         raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: pl.mods });

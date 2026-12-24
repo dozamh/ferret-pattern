@@ -2,6 +2,8 @@
 //! arrows and match marks, and no 3D model behind them. Also reads Capture's JSON export.
 
 use crate::unfold::{dist2, tri_area2, Island, V2};
+use std::fmt::Write;
+use std::sync::Arc;
 
 /// What makes a piece a photo piece. Its outline is the piece's own `uv`, in cm.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,12 +29,46 @@ pub struct ScanMark {
     pub label: String,
 }
 
+/// A photo as Capture works with it: kept in the project, so that it can be opened there again.
+#[derive(Debug, PartialEq)]
+pub struct Photo {
+    pub uid: String,
+    /// Capture's own notes about it (JSON in one line): calibration, outlines, marks
+    pub entry: String,
+    pub image: Arc<Vec<u8>>,
+    /// the outlines in it
+    pub ids: Vec<String>,
+}
+
+impl Photo {
+    pub fn new(uid: &str, entry: &str, image: Arc<Vec<u8>>) -> Photo {
+        let doc = Json::parse(entry);
+        let ids = doc.iter().flat_map(|d| d.get("pieces").map(Json::list).unwrap_or(&[])).filter_map(|p| p.get("id").and_then(Json::str)).map(String::from).collect();
+        Photo { uid: uid.into(), entry: entry.into(), image, ids }
+    }
+
+    /// Its outlines as pieces, as they were sent last.
+    pub fn pieces(&self) -> Vec<Island> {
+        let doc = Json::parse(&self.entry);
+        doc.iter().flat_map(|d| d.get("pieces").map(Json::list).unwrap_or(&[])).filter_map(|o| read_outline(o, &self.uid, false).ok()).collect()
+    }
+}
+
+/// Names of photos become names of files, so they are plain letters and digits.
+pub fn plain(uid: &str) -> bool {
+    !uid.is_empty() && uid.len() <= 64 && uid.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// Pieces read from Capture, and the photos they were read from (all pieces of these photos
 /// are in the list).
 #[derive(Default)]
 pub struct Sheet {
     pub pieces: Vec<Island>,
     pub photos: Vec<String>,
+    /// what Capture needs to open these photos again (photo, its notes)
+    pub entries: Vec<(String, String)>,
+    /// photos that were taken out there
+    pub dropped: Vec<String>,
 }
 
 /// Angle (degrees) that turns the direction a -> b to run up the fabric.
@@ -206,54 +242,139 @@ pub fn read_capture(text: &str) -> Result<Sheet, String> {
         return Err("not a Ferret Capture export".into());
     }
     let cut = doc.get("includes_allowance").is_some_and(|v| *v == Json::Bool(true));
-    let mut sheet = Sheet::default();
-    for p in doc.get("photo_ids").map(Json::list).unwrap_or(&[]) {
-        sheet.photos.extend(p.str().map(String::from));
+    let words = |k: &str| -> Vec<String> { doc.get(k).map(Json::list).unwrap_or(&[]).iter().filter_map(Json::str).map(String::from).collect() };
+    let mut sheet = Sheet { photos: words("photo_ids"), dropped: words("dropped_ids"), ..Sheet::default() };
+    let notes = words("session");
+    if notes.len() == sheet.photos.len() {
+        sheet.entries = sheet.photos.iter().cloned().zip(notes).filter(|e| plain(&e.0)).collect();
     }
+    for o in doc.get("outlines").map(Json::list).unwrap_or(&[]) {
+        let photo = o.get("photo_id").and_then(Json::str).unwrap_or("").replace(' ', "");
+        sheet.pieces.push(read_outline(o, &photo, cut)?);
+    }
+    if sheet.pieces.is_empty() && sheet.dropped.is_empty() {
+        return Err("there are no outlines in it".into());
+    }
+    Ok(sheet)
+}
+
+fn read_outline(o: &Json, photo: &str, cut: bool) -> Result<Island, String> {
     let pt = |v: &Json| -> Option<V2> {
         let l = v.list();
         // millimetres down the photo -> centimetres up the fabric
         Some([l.first()?.num()? / 10.0, -l.get(1)?.num()? / 10.0])
     };
-    for o in doc.get("outlines").map(Json::list).unwrap_or(&[]) {
-        let text = |k: &str| o.get(k).and_then(Json::str).unwrap_or("").replace(['\n', '\r'], " ");
-        let name = text("name");
-        let pts: Option<Vec<V2>> = o.get("points").map(Json::list).unwrap_or(&[]).iter().map(pt).collect();
-        let pts = pts.ok_or_else(|| format!("{name}: unreadable points"))?;
-        let mut marks = Vec::new();
-        for m in o.get("marks").map(Json::list).unwrap_or(&[]) {
-            if m.get("accepted") == Some(&Json::Bool(false)) {
-                continue;
-            }
-            let l: Vec<V2> = m.get("points").map(Json::list).unwrap_or(&[]).iter().filter_map(pt).collect();
-            if let [a, b] = l[..] {
-                let label = m.get("label").and_then(Json::str).unwrap_or("").replace(['\n', '\r'], " ");
-                marks.push(ScanMark { arrow: m.get("kind").and_then(Json::str) == Some("fur"), a, b, label });
-            }
+    let text = |k: &str| o.get(k).and_then(Json::str).unwrap_or("").replace(['\n', '\r'], " ");
+    let name = text("name");
+    let pts: Option<Vec<V2>> = o.get("points").map(Json::list).unwrap_or(&[]).iter().map(pt).collect();
+    let pts = pts.ok_or_else(|| format!("{name}: unreadable points"))?;
+    let mut marks = Vec::new();
+    for m in o.get("marks").map(Json::list).unwrap_or(&[]) {
+        let l: Vec<V2> = m.get("points").map(Json::list).unwrap_or(&[]).iter().filter_map(pt).collect();
+        if let [a, b] = l[..] {
+            let label = m.get("label").and_then(Json::str).unwrap_or("").replace(['\n', '\r'], " ");
+            marks.push(ScanMark { arrow: m.get("kind").and_then(Json::str) == Some("fur"), a, b, label });
         }
-        // the first arrow says how the piece lies on the fabric
-        let dir = marks.iter().find(|m| m.arrow).map(|m| up_angle(m.a, m.b));
-        let scan = Scan { id: text("id").replace(' ', ""), photo: text("photo_id").replace(' ', ""), name: name.trim().to_string(), dir, cut, marks };
-        // keep the numbers small: the piece starts around its own middle
-        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-        for p in &pts {
-            for k in 0..2 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
-        let mv = |p: V2| [p[0] - (lo[0] + hi[0]) * 0.5, p[1] - (lo[1] + hi[1]) * 0.5];
-        let pts: Vec<V2> = pts.into_iter().map(mv).collect();
-        let mut scan = scan;
-        for m in scan.marks.iter_mut() {
-            (m.a, m.b) = (mv(m.a), mv(m.b));
-        }
-        sheet.pieces.push(piece(&pts, scan).ok_or_else(|| format!("{name}: its outline crosses itself; fix it in Capture"))?);
     }
-    if sheet.pieces.is_empty() {
-        return Err("there are no outlines in it".into());
+    // the first arrow says how the piece lies on the fabric
+    let dir = marks.iter().find(|m| m.arrow).map(|m| up_angle(m.a, m.b));
+    let scan = Scan { id: text("id").replace(' ', ""), photo: photo.to_string(), name: name.trim().to_string(), dir, cut, marks };
+    // keep the numbers small: the piece starts around its own middle
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in &pts {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
     }
-    Ok(sheet)
+    let mv = |p: V2| [p[0] - (lo[0] + hi[0]) * 0.5, p[1] - (lo[1] + hi[1]) * 0.5];
+    let pts: Vec<V2> = pts.into_iter().map(mv).collect();
+    let mut scan = scan;
+    for m in scan.marks.iter_mut() {
+        (m.a, m.b) = (mv(m.a), mv(m.b));
+    }
+    piece(&pts, scan).ok_or_else(|| format!("{name}: its outline crosses itself; fix it in Capture"))
+}
+
+/// The list Capture opens: photos with its notes, and the outline to show first.
+pub fn write_open(photos: &[Arc<Photo>], pick: &str) -> String {
+    let list: Vec<String> = photos.iter().map(|p| format!("{{\"uid\":{},\"entry\":{}}}", quote(&p.uid), quote(&p.entry))).collect();
+    format!("{{\"photos\":[{}],\"pick\":{}}}", list.join(","), quote(pick))
+}
+
+fn quote(t: &str) -> String {
+    let mut s = String::with_capacity(t.len() + 2);
+    s.push('"');
+    for c in t.chars() {
+        match c {
+            '"' | '\\' => s.extend(['\\', c]),
+            c if (c as u32) < 32 => drop(write!(s, "\\u{:04x}", c as u32)),
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+    s
+}
+
+// ------------------------------------------------------------------ photos in the project file
+
+pub fn save_photos<'a>(photos: impl Iterator<Item = &'a Arc<Photo>>) -> String {
+    photos.map(|p| format!("capphoto {} {}\n", p.uid, p.entry.replace(['\n', '\r'], " "))).collect()
+}
+
+/// The pictures themselves. They are large and never change, so they are kept apart.
+pub fn save_images<'a>(photos: impl Iterator<Item = &'a Arc<Photo>>) -> String {
+    let mut s = String::new();
+    for p in photos {
+        let _ = write!(s, "capimage {} ", p.uid);
+        to_base64(&p.image, &mut s);
+        s.push('\n');
+    }
+    s
+}
+
+pub fn load_photos(text: &str) -> Vec<Arc<Photo>> {
+    let of = |head: &str| -> Vec<(&str, &str)> { text.lines().filter_map(|l| l.strip_prefix(head)?.split_once(' ')).filter(|x| plain(x.0)).collect() };
+    let images = of("capimage ");
+    let read = |(uid, entry): (&str, &str)| {
+        let image = images.iter().find(|i| i.0 == uid).and_then(|i| from_base64(i.1))?;
+        Some(Arc::new(Photo::new(uid, entry, Arc::new(image))))
+    };
+    of("capphoto ").into_iter().filter_map(read).collect()
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn to_base64(data: &[u8], out: &mut String) {
+    out.reserve(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            out.push(if k <= c.len() { B64[(v >> (18 - 6 * k)) as usize & 63] as char } else { '=' });
+        }
+    }
+}
+
+fn from_base64(t: &str) -> Option<Vec<u8>> {
+    let mut of = [255u8; 256];
+    B64.iter().enumerate().for_each(|(i, &c)| of[c as usize] = i as u8);
+    let t = t.trim_end().trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(t.len() * 3 / 4);
+    for c in t.chunks(4) {
+        let mut v = 0u32;
+        for k in 0..4 {
+            let x = c.get(k).map_or(0, |&b| of[b as usize]);
+            if x == 255 {
+                return None;
+            }
+            v = v << 6 | x as u32;
+        }
+        if c.len() == 1 {
+            return None;
+        }
+        out.extend(&v.to_be_bytes()[1..c.len()]);
+    }
+    Some(out)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -420,7 +541,8 @@ mod tests {
         assert!((p.area3d - 350.0).abs() < 1e-9 && (p.uv_area() - 350.0).abs() < 1e-9);
         assert!(p.is_disk());
         let sc = p.scan.as_ref().unwrap();
-        assert_eq!(sc.marks.len(), 2);
+        // also the one nobody looked at yet
+        assert_eq!(sc.marks.len(), 3);
         // the arrow points down on the photo: the piece is turned so its tip points up
         assert!((p.dir.unwrap() - 180.0).abs() < 1e-9);
         let (a, b) = (p.world(sc.marks[0].a), p.world(sc.marks[0].b));
@@ -434,6 +556,25 @@ mod tests {
         let m = mirrored(p);
         let (a, b) = (m.world(sc.marks[0].a), m.world(sc.marks[0].b));
         assert!(b[1] - a[1] > 14.9);
+    }
+
+    #[test]
+    fn photos_survive_the_project_file() {
+        let entry = r#"{"cal":{"mode":0},"name":"Pho\u00e9 \"1\"","pieces":[{"name":"Ear","id":"a1","points":[[0,0],[200,0],[200,300],[0,300]],"marks":[{"kind":"fur","points":[[50,50],[150,50]],"accepted":false}]}]}"#;
+        for n in 0..70usize {
+            let image: Vec<u8> = (0..n).map(|i| (i * 37 + n * 101) as u8).collect();
+            let p = Arc::new(Photo::new("ab12", entry, Arc::new(image)));
+            let text = format!("name x\n{}piece y\n", save_photos([&p].into_iter()) + &save_images([&p].into_iter()));
+            assert_eq!(load_photos(&text), [p]);
+        }
+        let p = Arc::new(Photo::new("ab12", entry, Arc::new(vec![1, 2, 3])));
+        assert_eq!(p.ids, ["a1"]);
+        assert_eq!(p.pieces()[0].scan.as_ref().unwrap().marks.len(), 1);
+        // the list for Capture reads back as it was
+        let doc = Json::parse(&write_open(&[p], "a1")).unwrap();
+        assert_eq!(doc.get("photos").unwrap().list()[0].get("entry").and_then(Json::str), Some(entry));
+        assert_eq!(doc.get("pick").and_then(Json::str), Some("a1"));
+        assert!(!plain("../x") && !plain("") && load_photos("capphoto ../x {}\ncapimage ../x AAAA\n").is_empty());
     }
 
     #[test]

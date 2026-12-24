@@ -1163,8 +1163,8 @@ pub fn save_text(cs: &CurveState) -> String {
     let mut s = String::new();
     let Some(base) = &cs.base else { return s };
     let _ = writeln!(s, "drawn {} {}", cs.next_group, cs.open_anyway as u8);
-    // 2: every seam of the file is a curve or an opening line
-    let _ = writeln!(s, "dver 2");
+    // 2: every seam of the file is a curve or an opening line; 3: cut without dents
+    let _ = writeln!(s, "dver 3");
     for p in &base.pos {
         let _ = writeln!(s, "bv {} {} {}", p[0], p[1], p[2]);
     }
@@ -1220,6 +1220,8 @@ pub fn save_text(cs: &CurveState) -> String {
 /// from the same file. The flag tells whether the lines have to be cut again: files of older
 /// versions also kept seams along mesh edges, which become curves here.
 pub fn load_text(text: &str, m: &Mesh, seams: &[bool], name: &str) -> (CurveState, bool) {
+    // (what Ferret Fit sends runs along its mesh edges: there are no dents to take out)
+    let sent = text.lines().any(|l| l.starts_with("sentpiece "));
     let mut cs = CurveState::default();
     let mut pos: Vec<V3> = Vec::new();
     let mut polys: Vec<Vec<usize>> = Vec::new();
@@ -1386,13 +1388,15 @@ pub fn load_text(text: &str, m: &Mesh, seams: &[bool], name: &str) -> (CurveStat
         l.retain(|&e| e < ne);
     }
     cs.edge_tags.resize(cs.curves.len(), Vec::new());
-    let again = cs.poly_base.len() != m.polys.len()
+    let odd = cs.poly_base.len() != m.polys.len()
         || cs.curve_edges.len() != cs.curves.len()
         || (0..cs.curves.len()).any(|i| !cs.curves[i].parts.is_empty() && cs.edge_tags[i].len() != cs.curve_edges[i].len());
-    if again {
+    if odd {
         cs.poly_base = (0..m.polys.len()).collect();
     }
     cs.curve_edges.resize(cs.curves.len(), Vec::new());
+    // (older versions left small dents in the lines: a new cut takes them out)
+    let again = odd || (ver < 3 && !sent && !cs.curves.is_empty());
     (cs, again)
 }
 
@@ -1585,6 +1589,11 @@ mod tests {
         assert_eq!(back.openings, cs.openings);
         assert_eq!(back.base.as_ref().unwrap().polys, s.mesh.polys);
         assert_eq!(back.next_group, 3);
+        // a project of the version before is cut again (its lines may have dents), but not what
+        // Ferret Fit sends
+        let old = save_text(&cs).replace("dver 3", "dver 2");
+        assert!(load_text(&old, &r.mesh, &r.seams, "Tote").1);
+        assert!(!load_text(&(old + "sentpiece 0 1 front\n"), &r.mesh, &r.seams, "Tote").1);
     }
 
     /// The farthest any place of line a lies from line b.

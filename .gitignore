@@ -12,3 +12,7 @@ mechanics.json
 # built Ferret Capture window (see capture/build.ps1)
 /capture/Ferret Capture
 __pycache__
+
+# built Ferret Fit window (see avatar/build.ps1)
+/avatar/Ferret Fit
+/avatar/target
