@@ -1,0 +1,10 @@
+Ferret Capture comes with these libraries, as separate files in "Ferret Capture/_internal":
+
+Qt 6 and PySide6    LGPL-3.0     https://doc.qt.io/qtforpython-6/licenses.html
+                                 source: https://download.qt.io/official_releases/
+OpenCV              Apache-2.0   https://opencv.org/license/
+FFmpeg (in OpenCV)  LGPL-2.1     https://ffmpeg.org/legal.html
+NumPy               BSD-3        https://numpy.org/doc/stable/license.html
+Python              PSF          https://docs.python.org/3/license.html
+
+You may replace the Qt and FFmpeg files with your own builds of the same version.

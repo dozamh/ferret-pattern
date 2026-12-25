@@ -6,11 +6,21 @@
 
 <p align="center">Unfold 3D models into true-size sewing patterns for fabric.</p>
 
-![Ferret Pattern: a fursuit on the left, its pattern packed on the fabrics on the right](docs/screenshot.png)
+![Ferret Pattern: a fursuit on the left, its pattern packed on the fabrics on the right](docs/ferret-pattern.png)
 
 Ferret Pattern takes a 3D model (OBJ, FBX or STL), lets you cut seams on it, and
 flattens every piece at its real size so it can be printed or traced and cut from fabric.
 Navigation and editing follow Blender's habits, so it should feel familiar if you model there.
+
+## Download
+
+**[Download Ferret Pattern for Windows](https://github.com/dozamh/ferret-pattern/releases/latest/download/Ferret-Pattern-Windows.zip)** (64-bit, nothing to install or build)
+
+1. Right click the zip, choose **Extract All…**, and keep the files of the folder together.
+2. Open **ferret-pattern.exe**, then **File ▸ Open** a model, or drop a file on the window.
+
+Ferret Fit and Ferret Capture are included: open them from the **Avatar** and **Capture** menus.
+The programs are not signed, so Windows may show "Windows protected your PC" the first time.
 
 ## Features
 
@@ -69,30 +79,6 @@ Navigation and editing follow Blender's habits, so it should feel familiar if yo
 - The app asks before it closes or opens something else over work that is not saved.
 - Projects save to `.fpat` files (plain text). 300 undo steps.
 
-![Pieces cut from two fabrics, one of them tiled on printer sheets](docs/screenshot-paper.png)
-
-![Seams drawn freely on the model: a coloured marking and a cut-out piece](docs/screenshot-lines.png)
-
-## Build
-
-You need [Rust](https://www.rust-lang.org/tools/install) (stable).
-
-```sh
-cargo build --release
-```
-
-The program is `target/release/ferret-pattern` (`ferret-pattern.exe` on Windows, with its
-icon built in). Run it and open a model with **File ▸ Open**, or drop a file on the window.
-
-Linux needs the usual window and file-dialog libraries (for example on Debian/Ubuntu:
-`libgtk-3-dev libxkbcommon-dev libwayland-dev`).
-
-Try it without a model of your own:
-
-```sh
-cargo run --release -- --sample tote      # also: beanie, sleeve, pillow
-```
-
 ## Controls
 
 | Where | Action |
@@ -114,6 +100,8 @@ cargo run --release -- --sample tote      # also: beanie, sleeve, pillow
 
 ## Pieces from photos
 
+![Ferret Capture: pattern pieces found in a photo, with their fur arrows](docs/ferret-capture.png)
+
 **Capture ▸ From photos…** opens Ferret Capture in its own window. Open or drop your photos,
 calibrate them (it explains how), check the outlines and the arrows and ticks it found, then
 press **Send to Ferret Pattern**. Every arrow and tick it found goes along, so remove wrong ones
@@ -132,20 +120,12 @@ line** in the Pieces tab.
 Closing Ferret Pattern closes Ferret Capture too. If it has work that you did not send or save,
 it asks first: send it, save it as a session, or let it go.
 
-The window is a separate Windows program in [capture](capture). Build it once with 64-bit
-Python 3.12:
-
-```powershell
-cd capture
-python -m pip install -r requirements.txt
-./build.ps1
-```
-
-This makes `capture/Ferret Capture`. To hand the app to someone, put that folder beside
-`ferret-pattern.exe`. A JSON exported from Capture opens with **File ▸ Open** too, but without
+A JSON exported from Capture opens with **File ▸ Open** too, but without
 the photos. Ferret Capture started on its own opens Ferret Pattern when you send.
 
 ## Garments from measurements
+
+![Ferret Fit: a fursuit fitted on an avatar made from measurements](docs/ferret-fit.png)
 
 **Avatar ▸ From measurements…** opens Ferret Fit in its own window. Type a client's measurements,
 dress the avatar, and send the outfit from the **Export** tab (**Send to Ferret Pattern…**). The
@@ -170,14 +150,38 @@ so that it can be opened in Ferret Fit again. Keep that in mind before you pass 
 With another model open it asks first: add the outfit behind it, open it as a new project, or not
 now. Closing Ferret Pattern closes Ferret Fit too, after asking about work you did not send.
 
-The window is a separate program in [avatar](avatar). Build it once:
+## Build it yourself
+
+Only needed to change the programs, or to run Ferret Pattern on Linux.
+
+You need [Rust](https://www.rust-lang.org/tools/install) (stable).
+
+```sh
+cargo build --release
+```
+
+The program is `target/release/ferret-pattern` (`ferret-pattern.exe` on Windows, with its
+icon built in). Run it and open a model with **File ▸ Open**, or drop a file on the window.
+
+Linux needs the usual window and file-dialog libraries (for example on Debian/Ubuntu:
+`libgtk-3-dev libxkbcommon-dev libwayland-dev`).
+
+Try it without a model of your own:
+
+```sh
+cargo run --release -- --sample tote      # also: beanie, sleeve, pillow
+```
+
+The two other windows are programs of their own, in [avatar](avatar) and [capture](capture)
+(Windows, 64-bit Python 3.12):
 
 ```powershell
 avatar/build.ps1
+python -m pip install -r capture/requirements.txt
+capture/build.ps1
 ```
 
-This makes `avatar/Ferret Fit`. To hand the app to someone, put that folder beside
-`ferret-pattern.exe`.
+Pushing a version tag such as `v0.1.0` builds the download on GitHub.
 
 ## Tests
 
