@@ -1221,7 +1221,7 @@ pub fn save_text(cs: &CurveState) -> String {
 /// versions also kept seams along mesh edges, which become curves here.
 pub fn load_text(text: &str, m: &Mesh, seams: &[bool], name: &str) -> (CurveState, bool) {
     // (what Ferret Fit sends runs along its mesh edges: there are no dents to take out)
-    let sent = text.lines().any(|l| l.starts_with("sentpiece "));
+    let sent = text.lines().any(|l| l == "fromfit" || l.starts_with("sentpiece "));
     let mut cs = CurveState::default();
     let mut pos: Vec<V3> = Vec::new();
     let mut polys: Vec<Vec<usize>> = Vec::new();

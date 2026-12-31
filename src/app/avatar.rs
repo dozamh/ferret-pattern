@@ -81,7 +81,7 @@ impl Arrived {
 
     /// Ferret Fit rounds the corners of the cut lines, so here pieces along the edge of a fabric
     /// may stick out by a few millimetres: move them in.
-    fn inside(p: &mut io::ProjectData) {
+    pub(super) fn inside(p: &mut io::ProjectData) {
         let Some(all) = p.islands.as_mut() else { return };
         let canvases = pattern::canvases(&p.fabrics, &p.fabric, all);
         let mut again = vec![false; all.len()];

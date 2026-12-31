@@ -410,6 +410,31 @@ fn a_place_for_a_pad_comes_along() {
     assert_eq!((c.islands.len(), marks(&c).len()), (4, 1), "{}", c.message);
 }
 
+/// A project that Ferret Fit saved as a file opens with its pieces inside the fabric, although
+/// the corners of the cut lines are a bit longer here.
+#[test]
+fn an_exported_project_lies_on_its_fabric() {
+    let sent = shirt(&SHIRT);
+    let mut text = String::new();
+    for l in sent.lines().filter(|l| !l.starts_with("sent")) {
+        let mut w: Vec<String> = l.split(' ').map(str::to_string).collect();
+        if w[0] == "piece" {
+            w[3] = format!("{:.4}", w[3].parse::<f64>().unwrap() - 0.2);
+        }
+        text += &(w.join(" ") + "\n");
+    }
+    for (mark, out) in [("", true), ("fromfit\n", false)] {
+        let f = std::env::temp_dir().join(format!("fit-exported-{}-{}.fpat", out, std::process::id()));
+        std::fs::write(&f, text.clone() + mark).unwrap();
+        let mut a = app();
+        a.open_now(&f);
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!((a.islands.len(), a.overlaps.len()), (4, 0), "{}", a.message);
+        assert_eq!(a.outside.is_empty(), !out, "{:?}", a.layout_warning());
+        assert!(!a.project_text().contains("fromfit"));
+    }
+}
+
 #[test]
 fn real_paws_come_in_and_are_updated() {
     if real("paws").is_none() {

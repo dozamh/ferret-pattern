@@ -61,6 +61,11 @@ impl App {
         );
         match which {
             Area::View3D => {
+                if hr.width() < 500.0 {
+                    // on a small screen the two groups of buttons would lie over each other
+                    child.spacing_mut().item_spacing.x = 3.0;
+                    child.spacing_mut().button_padding.x = 4.0;
+                }
                 child.toggle_value(&mut self.show_grain3d, "⇡ Grain").on_hover_text("Arrows on the pieces whose grain you set with the Grain tool");
                 child.toggle_value(&mut self.show_letters3d, "A Letters").on_hover_text("Show the seam letters on the model");
                 if child.toggle_value(&mut self.show_seams, "┄ Seams").on_hover_text("Off: normal and relief seams are hidden, only the lines tagged as Marking stay").changed() {

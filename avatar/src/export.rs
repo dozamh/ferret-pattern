@@ -618,6 +618,10 @@ fn ferret_project(b: Sheet, title: &str, sent: Option<Sent>) -> String {
     let _ = writeln!(s, "flat 20 1");
     let _ = writeln!(s, "printer 0.6 0.6 0.6 0.6 1 1");
     let _ = writeln!(s, "canvas -");
+    if sent.is_none() {
+        // a file of its own: tells Ferret Pattern to take the pieces as they are
+        let _ = writeln!(s, "fromfit");
+    }
     if let Some(t) = &sent {
         let _ = writeln!(s, "sent {}", t.who);
         let _ = writeln!(s, "sentparts {} {}", t.parts[0] as u8, t.parts[1] as u8);

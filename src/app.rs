@@ -1961,8 +1961,12 @@ impl App {
         };
         if ext == "fpat" || ext == "pfold" {
             match io::load_project(&String::from_utf8_lossy(&bytes)) {
-                Ok(p) => {
+                Ok(mut p) => {
                     let text = String::from_utf8_lossy(&bytes);
+                    if text.lines().any(|l| l == "fromfit") {
+                        // a project that Ferret Fit exported
+                        avatar::Arrived::inside(&mut p);
+                    }
                     let (cs, again) = crate::drawn::load_text(&text, &p.mesh, &p.seams, &p.mesh.name);
                     let fit = cs.base.as_ref().and_then(|b| crate::fit::load_text(&text, b)).map(Arc::new);
                     self.show_project(p, cs, again, fit);

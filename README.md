@@ -4,25 +4,100 @@
 
 <h1 align="center">Ferret Pattern</h1>
 
-<p align="center">Unfold 3D models into true-size sewing patterns for fabric.</p>
+<p align="center">Fursuits and clothes from measurements, paper patterns or 3D models:<br>true-size sewing patterns, and how much fabric to buy.</p>
 
-![Ferret Pattern: a fursuit on the left, its pattern packed on the fabrics on the right](docs/ferret-pattern.png)
+![Ferret Pattern: a fursuit with paws and a tail on the left, its pattern packed on the fabrics on the right](docs/ferret-pattern.png)
 
-Ferret Pattern takes a 3D model (OBJ, FBX or STL), lets you cut seams on it, and
-flattens every piece at its real size so it can be printed or traced and cut from fabric.
-Navigation and editing follow Blender's habits, so it should feel familiar if you model there.
+| | |
+| --- | --- |
+| **[Avatar maker](#avatar-maker)** | Type a client's measurements and dress their avatar: fursuit, paws, tail, padding or everyday clothes. The pattern makes itself. |
+| **[Capture](#capture-paper-patterns)** | Photograph paper patterns and get them as pieces at true size, with their fur arrows and match marks. |
+| **[Fabric budget](#fabric-budget)** | See how much of every fabric to buy, with the pieces packed tight on the roll. |
+| **[Patterns from 3D models](#patterns-from-3d-models)** | Draw seams on any OBJ, FBX or STL model, and every piece is laid flat at its real size. |
+
+They work together: what you make in the avatar maker or in Capture goes to the pattern with one
+button, and comes back for changes without losing the work you did there.
 
 ## Download
 
 **[Download Ferret Pattern for Windows](https://github.com/dozamh/ferret-pattern/releases/latest/download/Ferret-Pattern-Windows.zip)** (64-bit, nothing to install or build)
 
 1. Right click the zip, choose **Extract All…**, and keep the files of the folder together.
-2. Open **ferret-pattern.exe**, then **File ▸ Open** a model, or drop a file on the window.
+2. Open **ferret-pattern.exe**, then start with one of these:
+   - **Avatar ▸ From measurements…** opens the avatar maker, Ferret Fit.
+   - **Capture ▸ From photos…** opens Ferret Capture.
+   - **File ▸ Open** opens a 3D model, or drop a file on the window.
 
-Ferret Fit and Ferret Capture are included: open them from the **Avatar** and **Capture** menus.
 The programs are not signed, so Windows may show "Windows protected your PC" the first time.
 
-## Features
+## Avatar maker
+
+![Ferret Fit: a fursuit with paws, tail and padding fitted on an avatar made from measurements](docs/ferret-fit.png)
+
+Ferret Fit builds a client's body from their measurements and fits the outfit on it. Everything
+follows when a measurement or an option changes, and every piece is ready to cut.
+
+![Six outfits: fox, wolf with padding, deer with hooves, dragon with a big belly, dress, long sleeves with shorts](docs/ferret-fit-outfits.png)
+
+- **Body**: female or male, from size XS to XXL or from the client's own measurements, in cm or inches.
+- **Outfits**: fursuit or spandex bodysuit, as a full suit or only the sleeves, the legs or both; T-shirt,
+  long sleeves, tank top, dress, trousers, shorts and skirt.
+- **Paws**: hands with 4 or 5 fingers or hooves; feet as low paws, digitigrade high paws, hooves or
+  socks. With pads, lining and claws of 1 to 10 cm, sewn or 3D printed.
+- **Tails**: wolf, fox, husky, cat, lion, raccoon, skunk, ferret, bunny, deer, dragon and shark,
+  sewn in or on a belt.
+- **Padding**: chest, shoulders, back, arms, belly, hips, seat and digitigrade legs, to 3D print or to
+  cut from sheet foam.
+- **Colors and fur**: belly, arm and leg markings, a tip and rings for the tail, pile length, and a
+  fur preview.
+- **Results**: pattern pieces as PDF or SVG, 3D models as OBJ or STL, a worksheet, or straight to
+  Ferret Pattern.
+
+![Four paws for the hands and four for the feet](docs/ferret-fit-paws.png)
+
+Each part has a tab of its own with its options:
+
+![The Padding, Tail, Paws and Check tabs](docs/ferret-fit-options.png)
+
+[More about the avatar maker](#more-about-the-avatar-maker)
+
+## Capture paper patterns
+
+![Ferret Capture: pattern pieces found in a photo, with their fur arrows](docs/ferret-capture.png)
+
+Lay your paper or tape patterns on the floor next to a size reference and take a photo. Ferret
+Capture straightens the photo, finds the outline of every piece at its true size, and reads the fur
+arrows and match marks you drew on them.
+
+**Send to Ferret Pattern** then packs the pieces on the fabric, with every arrow running up the roll:
+
+![The same pieces packed on half a meter of fabric](docs/ferret-capture-fabric.png)
+
+No 3D model is needed: photograph old patterns to keep them, to print them again, or to see how much
+fabric they take. They can also be saved as SVG, DXF or JSON.
+
+[More about Capture](#more-about-capture)
+
+## Fabric budget
+
+![The pieces of a fursuit packed on their fabrics, with the list of fabric needed](docs/fabric-budget.png)
+
+Know what to buy before you order, for patterns from an avatar, from photos or from a 3D model:
+
+- **Fabric needed** lists every fabric with the length to buy and how much of it the pieces use. Set
+  the width of the roll, the seam allowance and the selvage, in meters or yards.
+- **Pack** lays the pieces as tight as it can and says how much of the length they take. Pieces may
+  lie in each other's curves and holes, and the grain and the direction of the fur stay right.
+- **Fabric you already have**: type the size of the piece you own, and see whether the pattern fits.
+- **Compare**: in the avatar maker the **Check** tab counts the fabric again with every change, so you
+  see at once what a longer tail or more padding takes.
+
+It counts fabric, not money: multiply the lengths by the prices of your shop.
+
+## Patterns from 3D models
+
+Open a model, draw where you want the seams, and the pieces appear next to it. Navigation and
+editing follow Blender's habits, so it should feel familiar if you model there.
 
 - **Real-size unfolding**: each piece keeps the surface area it covers on the model; a colour
   map shows where the fabric would stretch or squeeze.
@@ -98,34 +173,7 @@ The programs are not signed, so Windows may show "Windows protected your PC" the
 | Pieces | F2 rename · F3 fabric · F4 direction |
 | Anywhere | Ctrl N new project · Ctrl O open · Ctrl Z / Ctrl Shift Z undo/redo · Ctrl S save · N sidebar · T tools |
 
-## Pieces from photos
-
-![Ferret Capture: pattern pieces found in a photo, with their fur arrows](docs/ferret-capture.png)
-
-**Capture ▸ From photos…** opens Ferret Capture in its own window. Open or drop your photos,
-calibrate them (it explains how), check the outlines and the arrows and ticks it found, then
-press **Send to Ferret Pattern**. Every arrow and tick it found goes along, so remove wrong ones
-there. The pieces are packed on the fabric, each turned so that its arrow runs up the fabric.
-
-To change something later, choose **Capture ▸ Change the photo…**, **Change in Capture…** in the
-Pieces tab, or right click a piece. The photos open in Ferret Capture as you left them, also from
-a saved project. Send again, and the pieces are updated here: they keep their place, name,
-fabric, colour, pin and a direction you set by hand. Pieces you removed here stay away
-(**Capture ▸ Bring back** returns them), and Ctrl Z undoes an update. For this a project file
-holds a copy of its photos: it is larger, and whoever gets the file can see them.
-
-If the paper outline already has its seam allowance, tick **Outline is the cut
-line** in the Pieces tab.
-
-Closing Ferret Pattern closes Ferret Capture too. If it has work that you did not send or save,
-it asks first: send it, save it as a session, or let it go.
-
-A JSON exported from Capture opens with **File ▸ Open** too, but without
-the photos. Ferret Capture started on its own opens Ferret Pattern when you send.
-
-## Garments from measurements
-
-![Ferret Fit: a fursuit fitted on an avatar made from measurements](docs/ferret-fit.png)
+## More about the avatar maker
 
 **Avatar ▸ From measurements…** opens Ferret Fit in its own window. Type a client's measurements,
 dress the avatar, and send the outfit from the **Export** tab (**Send to Ferret Pattern…**). The
@@ -177,6 +225,29 @@ so that it can be opened in Ferret Fit again. Keep that in mind before you pass 
 With another model open it asks first: add the outfit behind it, open it as a new project, or not
 now. Closing Ferret Pattern closes Ferret Fit too, after asking about work you did not send.
 
+## More about Capture
+
+**Capture ▸ From photos…** opens Ferret Capture in its own window. Open or drop your photos,
+calibrate them (it explains how), check the outlines and the arrows and ticks it found, then
+press **Send to Ferret Pattern**. Every arrow and tick it found goes along, so remove wrong ones
+there. The pieces are packed on the fabric, each turned so that its arrow runs up the fabric.
+
+To change something later, choose **Capture ▸ Change the photo…**, **Change in Capture…** in the
+Pieces tab, or right click a piece. The photos open in Ferret Capture as you left them, also from
+a saved project. Send again, and the pieces are updated here: they keep their place, name,
+fabric, colour, pin and a direction you set by hand. Pieces you removed here stay away
+(**Capture ▸ Bring back** returns them), and Ctrl Z undoes an update. For this a project file
+holds a copy of its photos: it is larger, and whoever gets the file can see them.
+
+If the paper outline already has its seam allowance, tick **Outline is the cut
+line** in the Pieces tab.
+
+Closing Ferret Pattern closes Ferret Capture too. If it has work that you did not send or save,
+it asks first: send it, save it as a session, or let it go.
+
+A JSON exported from Capture opens with **File ▸ Open** too, but without
+the photos. Ferret Capture started on its own opens Ferret Pattern when you send.
+
 ## Build it yourself
 
 Only needed to change the programs, or to run Ferret Pattern on Linux.
@@ -208,7 +279,7 @@ python -m pip install -r capture/requirements.txt
 capture/build.ps1
 ```
 
-Pushing a version tag such as `v0.1.0` builds the download on GitHub.
+Pushing a version tag such as `v0.2.0` builds the download on GitHub.
 
 ## Tests
 
