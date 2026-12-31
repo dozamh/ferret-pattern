@@ -34,6 +34,11 @@ impl V3 {
     pub fn lerp(self, o: V3, t: f32) -> V3 {
         self + (o - self) * t
     }
+    /// Turned around an axis, by an angle.
+    pub fn turn(self, axis: V3, by: f32) -> V3 {
+        let (sn, cs) = by.sin_cos();
+        self * cs + axis.cross(self) * sn + axis * (axis.dot(self) * (1.0 - cs))
+    }
     pub fn to64(self) -> [f64; 3] {
         [self.x as f64, self.y as f64, self.z as f64]
     }
@@ -132,4 +137,14 @@ pub struct Mesh {
     pub nrm: Vec<V3>,
     pub col: Vec<[f32; 3]>,
     pub tris: Vec<[u32; 3]>,
+}
+
+impl Mesh {
+    pub fn add(&mut self, o: &Mesh) {
+        let n = self.pos.len() as u32;
+        self.pos.extend(&o.pos);
+        self.nrm.extend(&o.nrm);
+        self.col.extend(&o.col);
+        self.tris.extend(o.tris.iter().map(|t| t.map(|i| i + n)));
+    }
 }

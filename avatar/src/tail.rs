@@ -319,7 +319,7 @@ fn fabric_for(list: &mut Vec<Fabric>, name: &str, color: [f32; 3], pile: f32) ->
     if let Some(i) = list.iter().position(|f| f.color == color && (f.pile - pile).abs() < 0.05) {
         return i;
     }
-    list.push(Fabric { name: name.into(), color, pile });
+    list.push(Fabric { name: name.into(), color, pile, sheet: 0.0 });
     list.len() - 1
 }
 
@@ -804,12 +804,12 @@ pub fn build_belt_tail(form: &Form, t: &TailParams, off: f32) -> Garment {
     let loops = belt_loops(t);
     let (base, rim) = belt_base(form, t, off);
     let (n, lean) = (rim.len(), base.n);
-    let mut g = Garment { name: "Tail".into(), panels: vec![], seams: vec![], edges: vec![], fabrics: vec![] };
+    let mut g = Garment { name: "Tail".into(), panels: vec![], seams: vec![], edges: vec![], fabrics: vec![], marks: vec![] };
     let (l, r, seams) = panels(form, t, &base, &rim, &mut g.fabrics);
     g.panels = vec![l, r];
     let whole: Vec<usize> = (0..n).collect();
     if t.cap {
-        g.fabrics.push(Fabric { name: "Canvas".into(), color: [0.44, 0.41, 0.36], pile: 0.0 });
+        g.fabrics.push(Fabric { name: "Canvas".into(), color: [0.44, 0.41, 0.36], pile: 0.0, sheet: 0.0 });
         let canvas = g.fabrics.len() - 1;
         g.panels.push(Panel { name: "Tail cap".into(), fabric: canvas, ..disc(&rim, lean) });
         let right = disc_right(n);

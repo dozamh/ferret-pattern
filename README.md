@@ -133,6 +133,33 @@ garment and its filling come in as 3D models, cut into named pieces that lie on 
 the colors they have in Ferret Fit. Parts of the filling that are made to be 3D printed come as
 3D shapes only.
 
+**Hand paws**, **feet paws**, a **tail** and **padding** are ticked on the **Outfit** tab. Each has a
+tab of its own while it is on. What you take off or change for another style comes back the way you
+left it, also from a saved project. Paws are made to the client's own hands and feet:
+
+- Hands with 4 or 5 fingers, or hooves. The opening is as big as the wrist, without a zip; the hand
+  can come out at the fingers or at the wrist, where the cloth is only cut open. The paw follows the
+  shape of the hand, with the client's fingers in the middle of its own, and there is no stuffing in
+  it until you add some. Every finger is a round lobe of its own: the pattern is cut for a wide open
+  hand, and when the hand closes the fingers lie over each other. **Open the hand**, under **Pose**,
+  closes or spreads them in the view, to see where they join.
+- Feet as low paws, digitigrade high paws, hooves or socks, with a bottom of fur or of foam. The
+  front is one big round piece, cartoon style, with 3 to 5 toes as soft lines on it, or a hoof with
+  one straight cleft; how high they are, how big the front is and how deep the lines are can be set.
+  Heel and instep always pass through them. Socks have paw prints below.
+- Digitigrade feet have the filling of the calf and the hock in them, and the suit has none there.
+  It is behind the leg; in front there is only a thin wall that holds the shape. Hooves and socks
+  can have it too. Low paws have only a height.
+- Claws of 1 to 10 cm, from blunt to as pointed as a needle, sewn or 3D printed. A printed claw is
+  on a round plate with holes: the plate stays inside, is sewn on through the holes, and the fur
+  lies in the groove above it.
+- On top of the suit or sewn into it, with a lining, stuffed toes and pads, and hooves of cloth or
+  3D printed. The right paw can have other colors than the left one. The legs of a suit end where
+  the feet paws that are sewn to them begin.
+
+**Filling**, **Fur** and **See-through** are switched in the bar at the top; all else that can be
+shown or hidden is under **Visibility**.
+
 **Avatar ▸ Change …'s outfit…** opens the same outfit in Ferret Fit again, also from a saved
 project. Change it there and send it again:
 

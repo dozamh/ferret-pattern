@@ -286,6 +286,9 @@ impl Assembly {
                 if l.is_empty() {
                     l.push(format!("One piece, nothing to {}", if sew { "sew" } else { "glue" }));
                 }
+                if crate::paws::is_foam_toe(&p.name) {
+                    l.push("Glue it to the front of the shoe, on its dotted line".into());
+                }
                 if p.name.contains(" layer ") {
                     l.push("Put it into the layer before it and glue the two together".into());
                 }

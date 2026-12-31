@@ -215,9 +215,21 @@ fn old_chest() -> Chest {
     Chest::Rounded
 }
 
+/// Feet paws that are sewn to the legs of a suit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Boots {
+    /// how far up they go from the ankle (cm): there the legs of the suit end
+    pub high: f32,
+    /// the calf in them, and the height of its hock as a share of the inseam
+    pub calf: Option<(Part, f32)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SuitParams {
+    /// Not a setting of the suit: it comes from the feet paws.
+    #[serde(skip)]
+    pub boots: Option<Boots>,
     pub covers: Cover,
     /// Whether the legs of the suit go down over the calves. Without them they end below the knee.
     pub calves: bool,
@@ -279,6 +291,7 @@ impl SuitParams {
     pub fn preset(style: TopStyle) -> Self {
         let base = SuitParams {
             covers: Cover::Full,
+            boots: None,
             calves: true,
             ease_body: 0.0,
             ease_limbs: 0.0,
@@ -361,6 +374,7 @@ impl SuitParams {
     /// switched off one by one after that.
     pub fn set_digi(&mut self, on: bool) {
         self.digi = on;
+        self.padded |= on;
         self.on.thighs = on;
         self.on.calves = on;
     }
@@ -370,13 +384,32 @@ impl SuitParams {
         let p = self.foam();
         let part = |on: bool, pad: &str, t: f32, digi: f32| {
             let digi = if self.digi { digi.max(0.0) } else { 0.0 };
-            (self.padded && on && self.reaches(pad) && (t > 0.05 || digi > 0.02)).then_some(Part { t, digi })
+            (self.padded && on && self.reaches(pad) && (t > 0.05 || digi > 0.02)).then_some(Part { t, digi, front: None })
         };
-        LegPads { thigh: part(self.on.thighs, "Thighs", p.thighs, 1.0), calf: part(self.on.calves, "Calves", p.calves, self.digi_calf), hock: self.hock * body.lm.crotch, end: (!self.calves).then(|| self.leg_end(body)), least: self.filling.least() }
+        LegPads { thigh: part(self.on.thighs, "Thighs", p.thighs, 1.0), calf: part(self.on.calves, "Calves", p.calves, self.digi_calf), hock: self.hock * body.lm.crotch, end: (!self.calves).then(|| self.leg_end(body)), boots: None, least: self.filling.least() }
+    }
+
+    /// How high the leg markings go (cm). With feet paws sewn on only what is above those is there.
+    pub fn marks_end(&self, body: &Body) -> Option<f32> {
+        let end = lerp(SuitParams { boots: None, ..self.clone() }.leg_end(body), body.lm.crotch, self.sock_len);
+        (self.socks && self.covers.legs() && self.calves && (self.boots.is_none() || end > self.leg_end(body) + 4.0)).then_some(end)
+    }
+
+    /// The same with the calf that is in feet paws sewn to the suit: the shape of the whole leg.
+    pub fn leg_shape(&self, body: &Body) -> LegPads {
+        let mut l = self.leg_pads(body);
+        if let Some(Boots { calf: Some((q, hock)), .. }) = self.boots {
+            l.calf = (q.t > 0.05 || q.digi > 0.02).then_some(q);
+            (l.hock, l.boots) = (hock * body.lm.crotch, Some(self.leg_end(body)));
+        }
+        l
     }
 
     /// Lowest edge of the suit's legs.
     pub fn leg_end(&self, b: &Body) -> f32 {
+        if let Some(q) = self.boots {
+            return b.lm.ankle + q.high.min(crate::paws::boot_most(b)).max(3.0);
+        }
         if self.calves { b.lm.ankle + 0.012 * b.lm.height + self.leg_short } else { (b.lm.calf + self.thigh_end).clamp(b.lm.ankle + 4.0, b.lm.knee - 2.0) }
     }
 }
@@ -491,6 +524,11 @@ pub struct Form<'a> {
 const SKIN_PARTS: u32 = TRUNK | LEG | ARM;
 
 impl<'a> Form<'a> {
+    /// The client with nothing on but this padding on the legs.
+    pub fn legs_only(body: &'a Body, l: &LegPads) -> Form<'a> {
+        Form { body, leg: Some(LegFoam::new(body, l)), pads: vec![], arm_pads: vec![], breast: None, cuff: None, hem: None }
+    }
+
     pub fn new(body: &'a Body, s: &SuitParams) -> Form<'a> {
         let lm = body.lm;
         let u = lm.height / 168.0;
@@ -542,7 +580,7 @@ impl<'a> Form<'a> {
             (breast(body, p.chest), slope, 3.0 * u)
         });
         let hem = (s.covers.legs() && !s.covers.body()).then(|| waistline(body, s));
-        let legs = s.leg_pads(body);
+        let legs = s.leg_shape(body);
         let leg = (legs.thigh.is_some() || legs.calf.is_some()).then(|| LegFoam::new(body, &legs));
         // the sleeves of filling meet at the elbow
         let cuff = (p.arms > 0.05 || p.forearms > 0.05).then(|| (if p.arms > 0.05 { 0.26 } else { 0.53 } * al, if p.forearms > 0.05 { 1.1 } else { 0.53 } * al, s.filling.least()));
@@ -556,11 +594,15 @@ impl<'a> Form<'a> {
     /// Distance to the padded form (torso, arms and legs without hands, feet and head).
     #[inline]
     pub fn dist(&self, p: V3, mask: u32) -> f32 {
-        let q = v3(p.x.abs(), p.y, p.z);
+        self.left_dist(v3(p.x.abs(), p.y, p.z), mask)
+    }
+
+    /// The same without the right side.
+    pub fn left_dist(&self, q: V3, mask: u32) -> f32 {
         let trunk = mask & !(ARM | HAND);
         let mut d = f32::MAX;
         if trunk != 0 {
-            d = self.body.parts(q, trunk);
+            d = self.body.left_parts(q, trunk);
             if mask & TORSO != 0 {
                 if let Some((b, slope, melt)) = &self.breast {
                     d = smin(d - slope.at(q), b.eval(q), *melt);
@@ -583,7 +625,7 @@ impl<'a> Form<'a> {
                     t = smax(t, least * on, 0.3 * on);
                 }
             }
-            let a = self.body.parts(q, mask & (ARM | HAND)) - t;
+            let a = self.body.left_parts(q, mask & (ARM | HAND)) - t;
             d = if d == f32::MAX { a } else { smin(d, a, 3.6) };
         }
         d
@@ -1081,6 +1123,25 @@ pub fn build_suit(form: &Form, style: TopStyle, s: &SuitParams, t: &TailParams) 
         relax(&mut pos, 7, 0.45, &|i| i >= lo && i < hi);
     }
 
+    // --- feet paws that are sewn on go on just where the legs end: there these lie close ---
+    // (tightening pulls an edge towards the row above it)
+    if s.boots.is_some() && legs {
+        const ROWS: usize = 6;
+        let mut ids: Vec<(usize, u32)> = (0..ROWS * cols).flat_map(|i| [(i / cols, id_f[i]), (i / cols, id_b[i])]).collect();
+        ids.sort_unstable_by_key(|i| i.1);
+        ids.dedup();
+        for (r, i) in ids {
+            let p = pos[i as usize];
+            let mut q = p;
+            for _ in 0..5 {
+                let (g, d) = grad(&legf, q, 0.2);
+                let g = v3(g.x, 0.0, g.z);
+                q = q - g * (d / g.dot(g).max(0.2)).clamp(-0.6, 0.6);
+            }
+            pos[i as usize] = p.lerp(q, 1.0 - smoothstep(0.0, ROWS as f32, r as f32));
+        }
+    }
+
     // --- panels of both sides ---
     let take = |ids: &[u32]| -> Vec<V3> { ids.iter().map(|&i| pos[i as usize]).collect() };
     let mut left: Vec<Panel> = Vec::new();
@@ -1095,8 +1156,8 @@ pub fn build_suit(form: &Form, style: TopStyle, s: &SuitParams, t: &TailParams) 
         left.push(p);
     }
     let name = if body { style.label().to_string() } else { format!("{} {}", if style == TopStyle::Fursuit { "Fursuit" } else { "Spandex" }, s.covers.label().to_lowercase()) };
-    let mut g = Garment { name, panels: vec![], seams: vec![], edges: vec![], fabrics: vec![] };
-    g.fabrics.push(Fabric { name: if s.pile > 0.0 { "Main fur" } else { "Main fabric" }.into(), color: s.color, pile: s.pile });
+    let mut g = Garment { name, panels: vec![], seams: vec![], edges: vec![], fabrics: vec![], marks: vec![] };
+    g.fabrics.push(Fabric { name: if s.pile > 0.0 { "Main fur" } else { "Main fabric" }.into(), color: s.color, pile: s.pile, sheet: 0.0 });
     g.panels = left.clone();
     g.panels.extend(left.iter().map(|p| p.mirrored(p.name.replace(" L", " R"))));
     // where front, back and sleeve of the left (0) and right (1) side are
@@ -1183,15 +1244,16 @@ pub fn build_suit(form: &Form, style: TopStyle, s: &SuitParams, t: &TailParams) 
 
     // --- markings: cut along the net's own lines, so the new seams are smooth ---
     let fabric = |g: &mut Garment, name: &str, color: [f32; 3]| -> usize {
-        g.fabrics.push(Fabric { name: name.into(), color, pile: s.pile });
+        g.fabrics.push(Fabric { name: name.into(), color, pile: s.pile, sheet: 0.0 });
         g.fabrics.len() - 1
     };
-    let (socks, gloves, chest) = (s.socks && legs && s.calves, s.gloves && arms, s.belly && legs);
+    let sock_end = s.marks_end(b);
+    let (socks, gloves, chest) = (sock_end.is_some(), s.gloves && arms, s.belly && legs);
     let same = socks && gloves && s.mark_color == s.sock_color;
     let arm_marks = gloves.then(|| fabric(&mut g, if same { "Markings" } else { "Arm markings" }, s.mark_color));
     let leg_marks = if same { arm_marks } else { socks.then(|| fabric(&mut g, "Leg markings", s.sock_color)) };
     let belly = if chest { Some(fabric(&mut g, "Belly", s.belly_color)) } else { None };
-    let sock_r = ((s.sock_len * n_leg as f32) as usize).clamp(2, n_leg - 2);
+    let sock_r = ((sock_end.map_or(s.sock_len, |y| (y - y_hem) / (lm.crotch - y_hem)) * n_leg as f32) as usize).clamp(2, n_leg - 2);
     let glove_r = (((1.0 - s.glove_len) * (s_rows - 1) as f32) as usize).clamp(3, s_rows - 3);
     for (k, sd) in ["L", "R"].into_iter().enumerate() {
         for (pi, part) in if legs { vec![(pf(k), "front"), (pb(k), "back")] } else { vec![] } {

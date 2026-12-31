@@ -325,6 +325,8 @@ pub struct App {
     panel_rect: Rect,
     /// the center line on the uncut model, with the axis it was made for
     center_cache: std::cell::RefCell<Option<(usize, Arc<Vec<[mesh::V3; 2]>>)>>,
+    /// layers of cloth over each face of the uncut model
+    layer_cache: std::cell::RefCell<Option<(usize, Arc<Vec<u8>>)>>,
     path_cache: std::cell::RefCell<Vec<(crate::drawn::Curve, Option<Arc<crate::drawn::CurvePath>>)>>,
     markings: Vec<(usize, V2, V2)>,
     /// Point tool: the place pointed at, and the one left there by a click
@@ -540,6 +542,7 @@ impl App {
             panel_rect: Rect::NOTHING,
             path_cache: Default::default(),
             center_cache: Default::default(),
+            layer_cache: Default::default(),
             markings: Vec::new(),
             probe: None,
             probe_set: None,

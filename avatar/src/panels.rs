@@ -1,16 +1,17 @@
 //! The side panels: client on the left; outfit, colors, padding, tail, filling, checks and export
 //! on the right.
 
-use crate::app::{FitApp, Tab, default_cam};
+use crate::app::{FitApp, Near, Tab, default_cam};
 use crate::export::{self, Group, Item, Units};
 use crate::fmt_name;
 use crate::garment::*;
 use crate::measure::{BodyBase, FIELDS, Measurements, SIZES};
+use crate::paws::{self, CLAW_LONG, Claws, FeetPaws, FootStyle, HandPaws, HandStyle, Sole, Worn};
 use crate::project::{ROLL, Sheet, Yardage};
 use crate::sheets::Paper;
 use crate::suit::{Chest, Closure, Cover, HOCK_HIGH, HOCK_OUT, LegSeams, Make, PadField, PadGroup, Pads, SuitParams, neck_room};
 use crate::tail::{TailParams, TailStyle, widest_belt};
-use crate::theme::{self, CARD_ON, GOOD, Kind, WARN, card, color_button, group, len_text, length_box, note, part, pills, row, slide, slider, switch_group, switch_row};
+use crate::theme::{self, CARD_ON, GOOD, Kind, WARN, card, color_button, fold_group, group, len_text, length_box, note, part, pills, row, slide, slider, switch_group, switch_row};
 use eframe::egui;
 use egui::{Color32, RichText, Vec2};
 
@@ -33,6 +34,9 @@ impl FitApp {
                 let i = self.inch;
                 slide(ui, i, "Arms out", "Padded suits need open arms, or the foam pushes against them", &mut self.st.m.arm_angle, 15.0..=85.0, Deg);
                 slide(ui, i, "Legs apart", "", &mut self.st.m.leg_angle, 1.0..=16.0, Deg);
+                if self.st.paws.hands.on && slide(ui, i, "Open the hand", "Spreads the fingers of the hand paws in the view, to see where they join. In the middle the hand is as open as one holds it comfortably. The pattern does not change: it is always made for the wide open hand, so that no finger is in the way of the next one", &mut self.open_hand, 0.0..=1.0, Share).changed() {
+                    self.built.open_hands(self.open_hand);
+                }
             });
             if ui.button("Save only the measurements…").on_hover_text("A small file with this client's body, to use with other outfits").clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("Client measurements", &["json"]).set_file_name(format!("{}.json", fmt_name(&self.st.m.client))).save_file() {
@@ -51,10 +55,7 @@ impl FitApp {
             let mut base = self.st.m.base;
             if row(ui, "Body", "The shape everything starts from; the measurements do the rest", |ui| pills(ui, &mut base, &[(BodyBase::Female, "Female", ""), (BodyBase::Male, "Male", "")])) {
                 let old = self.st.m.clone();
-                // a chest shape picked by hand stays
-                if self.st.suit.chest == Chest::usual(old.base) {
-                    self.st.suit.chest = Chest::usual(base);
-                }
+                self.st.usual_chest(old.base, base);
                 self.st.m = Measurements { client: old.client, arm_angle: old.arm_angle, leg_angle: old.leg_angle, ..Measurements::sized(base, 2) };
                 let c = default_cam(self.st.m.height);
                 (self.cam.dist, self.cam.target) = (c.dist, c.target);
@@ -77,7 +78,7 @@ impl FitApp {
 
     fn measure_box(&mut self, ui: &mut egui::Ui) {
             let mut hovered = None;
-            for group in ["Lengths", "Upper body", "Lower body", "Arms", "Head", "Hands"] {
+            for group in ["Lengths", "Upper body", "Lower body", "Arms", "Head", "Hands", "Feet"] {
                 egui::CollapsingHeader::new(RichText::new(group).strong().color(Color32::from_gray(235))).show(ui, |ui| {
                     if group == "Hands" {
                         let mut share = self.st.m.fingers();
@@ -107,20 +108,28 @@ impl FitApp {
 
     pub fn ui_outfit(&mut self, ui: &mut egui::Ui) {
         ui.scope(|ui| {
-            ui.spacing_mut().button_padding.x = 6.0;
-            pills(
-                ui,
-                &mut self.tab,
-                &[
-                    (Tab::Outfit, "Outfit", "What the client wears, and how it fits"),
-                    (Tab::Colors, "Colors", "Colors and markings, part by part"),
-                    (Tab::Padding, "Padding", "Shapes under the suit, and digitigrade legs"),
-                    (Tab::Tail, "Tail", "Tail style and size"),
-                    (Tab::Filling, "Filling", "What the padding and the tail are made of: printed or from sheet foam"),
-                    (Tab::Check, "Check", "Fit, seams and fabric needed"),
-                    (Tab::Export, "Export", "Choose what to save to a folder"),
-                ],
-            );
+            let mut tabs = vec![
+                (Tab::Outfit, "Outfit", "What the client wears, and how it fits"),
+                (Tab::Colors, "Colors", "Colors and markings, part by part"),
+                (Tab::Padding, "Padding", "Shapes under the suit, and digitigrade legs"),
+                (Tab::Tail, "Tail", "Tail style and size"),
+                (Tab::Paws, "Paws", "Hand paws and feet paws: style, size, pads, claws and lining"),
+                (Tab::Filling, "Filling", "What the padding, the tail and the feet paws are made of: printed or from sheet foam"),
+                (Tab::Check, "Check", "Fit, seams and fabric needed"),
+                (Tab::Export, "Export", "Choose what to save to a folder"),
+            ];
+            // these are only there while there is something to set up on them
+            tabs.retain(|t| match t.0 {
+                Tab::Padding => self.has_padding(),
+                Tab::Tail => self.st.tail.style != TailStyle::None,
+                Tab::Paws => self.st.paws.hands.on || self.st.paws.feet.on,
+                _ => true,
+            });
+            if !tabs.iter().any(|t| t.0 == self.tab) {
+                self.tab = Tab::Outfit;
+            }
+            ui.spacing_mut().button_padding.x = if tabs.len() > 7 { 2.5 } else { 6.0 };
+            pills(ui, &mut self.tab, &tabs);
         });
         ui.separator();
         self.hot_piece = None;
@@ -132,6 +141,7 @@ impl FitApp {
             Tab::Colors => self.tab_colors(ui),
             Tab::Padding => self.tab_padding(ui),
             Tab::Tail => self.tab_tail(ui),
+            Tab::Paws => self.tab_paws(ui),
             Tab::Filling => self.tab_filling(ui),
             Tab::Check => self.tab_check(ui),
             Tab::Export => self.tab_export(ui),
@@ -140,17 +150,19 @@ impl FitApp {
 
     fn wear(&mut self, s: TopStyle) {
         self.status = self.st.pick_top(s).unwrap_or_else(|| format!("{} on.", s.label()));
-        if s == TopStyle::Fursuit {
-            self.layers.fur = true;
-        }
+    }
+
+    /// Padding goes under a suit, and is switched on for all of it on the Outfit tab.
+    fn has_padding(&self) -> bool {
+        self.st.top.style.is_suit() && self.st.suit.padded
     }
 
     /// All tails in one list.
     fn tail_list(&mut self, ui: &mut egui::Ui) {
         let mut style = self.st.tail.style;
-        if choose(ui, "tail_style", 150.0, &mut style, &TailStyle::ALL.map(|s| (s, s.label()))) {
+        if choose(ui, "tail_style", 150.0, &mut style, &TailStyle::ALL[1..].iter().map(|s| (*s, s.label())).collect::<Vec<_>>()) {
             self.st.pick_tail(style);
-            self.status = if style == TailStyle::None { "Tail taken off.".into() } else { format!("Tail: {}.", style.label()) };
+            self.status = format!("Tail: {}.", style.label());
         }
     }
 
@@ -165,6 +177,7 @@ impl FitApp {
                 self.suit_type(ui);
             }
         });
+        self.part_switches(ui);
         if self.st.top.style.is_suit() {
             self.suit_options(ui);
             return;
@@ -197,7 +210,7 @@ impl FitApp {
         group(ui, "Bottom", |ui| {
             let mut style = self.st.bottom.style;
             if row(ui, "Garment", "", |ui| choose(ui, "bottom_style", 190.0, &mut style, &BottomStyle::ALL.map(|s| (s, s.label())))) {
-                self.st.bottom = BottomParams::preset(style);
+                self.st.pick_bottom(style);
             }
         });
         if self.st.bottom.style != BottomStyle::None {
@@ -214,6 +227,284 @@ impl FitApp {
                     slide(ui, i, "Hem opening", "Girth of the leg opening", &mut b.hem_opening, 20.0..=90.0, Len);
                 }
             });
+        }
+    }
+
+    /// What there can be beside the garment itself. Each has a tab of its own while it is on.
+    fn part_switches(&mut self, ui: &mut egui::Ui) {
+        group(ui, "Paws, tail and padding", |ui| {
+            let (mut hands, mut feet, mut tail) = (self.st.paws.hands.on, self.st.paws.feet.on, self.st.tail.style != TailStyle::None);
+            let suit = self.st.top.style.is_suit();
+            let mut padded = self.has_padding();
+            egui::Grid::new("parts").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                if ui.checkbox(&mut hands, "Hand paws").on_hover_text("Paws or hooves for the hands, over the suit or sewn into it").changed() {
+                    self.st.put_on_hands(hands);
+                    self.on_feet = !hands;
+                    self.status = if hands { "Hand paws on. Their style and size are on the Paws tab." } else { "Hand paws taken off. They come back as they were." }.into();
+                }
+                if ui.checkbox(&mut feet, "Feet paws").on_hover_text("Paws, hooves or socks for the feet, over the suit or sewn into it").changed() {
+                    self.st.put_on_feet(feet);
+                    self.on_feet = feet || !hands;
+                    self.status = if feet { "Feet paws on. Their style and size are on the Paws tab." } else { "Feet paws taken off. They come back as they were." }.into();
+                }
+                ui.end_row();
+                if ui.checkbox(&mut tail, "Tail").on_hover_text("Sewn into the suit, or on a belt with any other outfit").changed() {
+                    self.st.put_on_tail(tail);
+                    self.status = if tail { "Tail on. Its style and size are on the Tail tab." } else { "Tail taken off. It comes back as it was." }.into();
+                }
+                let r = ui.add_enabled(suit, egui::Checkbox::new(&mut padded, "Padding"));
+                if r.on_hover_text("Shapes under the suit, and digitigrade legs").on_disabled_hover_text("Padding goes under a suit. Pick a fursuit first").changed() {
+                    self.st.suit.padded = padded;
+                    self.status = if padded { "Padding on. Tick the pads you want on the Padding tab." } else { "Padding taken off. It comes back as it was." }.into();
+                }
+                ui.end_row();
+            });
+            note(ui, "Each of them has a tab of its own while it is ticked, for its style and size.");
+        });
+    }
+
+    /// Hands or feet, a box for each part of them.
+    fn tab_paws(&mut self, ui: &mut egui::Ui) {
+        let (hands, feet) = (self.st.paws.hands.on, self.st.paws.feet.on);
+        if hands && feet {
+            let mut on_feet = self.on_feet;
+            if row(ui, "Set up", "", |ui| pills(ui, &mut on_feet, &[(false, "Hand paws", ""), (true, "Feet paws", "")])) {
+                self.look_near(if on_feet { Near::Foot } else { Near::Hand });
+            }
+        } else {
+            self.on_feet = feet;
+        }
+        if self.on_feet { self.feet_boxes(ui) } else { self.hand_boxes(ui) }
+    }
+
+    fn hand_boxes(&mut self, ui: &mut egui::Ui) {
+        let i = self.inch;
+        let (can, sewn) = (self.st.can_sew_hands(), self.st.hands_sewn());
+        let opening = paws::hand_opening(&self.built);
+        let tucked = self.st.m.hand_tucked;
+        let mut near = None;
+        let p = &mut self.st.paws.hands;
+        let hoof = p.hoofed();
+        group(ui, "Hand paws", |ui| {
+            row(ui, "Style", "", |ui| pills(ui, &mut p.style, &HandStyle::ALL.map(|s| (s, s.label(), if s == HandStyle::Four { "Ring and little finger share one finger of the paw" } else if s == HandStyle::Hooves { "Two hooves for two fingers each, and one for the thumb" } else { "" }))));
+            worn_row(ui, &mut p.worn, can, "Its cuff goes over the end of the sleeve, and it comes off", "The sleeve and the paw become one piece");
+            near = look_row(ui, &[(Near::Hand, "Back"), (Near::Palm, "Palm")]);
+            note(ui, "Made to the client's own hand: girths and fingers are on the left under Measurements, Hands. How far the hand is open is there under Pose.");
+        });
+        group(ui, "Stuffing", |ui| {
+            slide(ui, i, if hoof { "Hooves" } else { "Fingers" }, "Thickness of the stuffing around each finger. More makes them rounder and puffier", &mut p.stuff, 0.0..=3.0, Len);
+            slide(ui, i, "Back of the hand", "", &mut p.back, 0.0..=2.6, Len);
+            slide(ui, i, "Longer fingers", "How much further the paw reaches than the client's fingers, besides the stuffing", &mut p.longer, 0.0..=4.0, Len);
+            if p.stuff < 0.05 && p.back < 0.05 {
+                note(ui, "There is no stuffing in the hand now: the paw lies close around it.");
+            }
+        });
+        group(ui, "Opening and cuff", |ui| {
+            if !sewn {
+                slide(ui, i, "Room", "Girth of the opening beyond the sleeve or arm that goes into it", &mut p.ease, 0.0..=5.0, Len);
+                slide(ui, i, "Cuff", "How far it goes up the arm from the wrist", &mut p.cuff, 1.0..=20.0, Len);
+                switch_row(ui, &mut p.own_cuff, "Own cuff", "The cuff is a piece of its own, for longer fur", |ui| {
+                    color_button(ui, &mut p.cuff_color);
+                });
+                if p.own_cuff {
+                    slide(ui, i, "   Pile length", "", &mut p.cuff_pile, 0.0..=10.0, Len);
+                }
+            }
+            if let Some(o) = opening {
+                let more = paws::stretch(tucked, o);
+                note(ui, format!("The opening is {} around, as big as the wrist with its sleeve. No zip.{}", len_text(o, i), if more > 0.02 { format!(" With the thumb tucked in the hand is {}, so take fur and lining that stretch by {:.0} % there.", len_text(tucked, i), more * 100.0) } else { String::new() }));
+            }
+            part(ui, "To get the hand out");
+            ui.checkbox(&mut p.finger_slits, "Openings at the fingers").on_hover_text("A cut across the root of each finger, on the palm: the client's fingers come out to hold things");
+            ui.checkbox(&mut p.wrist_slit, "Opening at the wrist").on_hover_text("A cut across the palm side of the wrist: the whole hand comes out");
+        });
+        let on = switch_group(ui, "Paw pads", "Pieces of their own, stuffed and sewn on", p.pads, |ui| {
+            slide(ui, i, "Stuffing", "How far they stand out", &mut p.pad_stuff, 0.0..=1.5, Len);
+            row(ui, "Color", "", |ui| color_button(ui, &mut p.pad_color));
+        });
+        p.pads = on;
+        if hoof {
+            group(ui, "Hooves", |ui| {
+                row(ui, "Made of", "", |ui| pills(ui, &mut p.hard, &[(false, "Fabric", "Two pieces each, stuffed. Take cloth that stretches a little, like fleece or minky"), (true, "3D print", "Hard shells to glue into the fur")]));
+                row(ui, "Color", "", |ui| color_button(ui, &mut p.claw_color));
+            });
+        } else {
+            claw_box(ui, i, &mut p.claws, (&mut p.claw_len, &mut p.claw_tip), &mut p.claw_color);
+        }
+        group(ui, "Fabric", |ui| {
+            row(ui, "Color", "", |ui| color_button(ui, &mut p.color));
+            slide(ui, i, "Pile length", "Short fur shows the shape of the fingers best", &mut p.pile, 0.0..=6.0, Len);
+            switch_row(ui, &mut p.lining, "Lining", "A glove of its own inside, so that the stuffing stays in its place", |ui| {
+                color_button(ui, &mut p.lining_color);
+            });
+        });
+        let had = &mut self.st.kept.right_hand;
+        let mut c = p.right.or(*had).unwrap_or(p.colors());
+        let on = other_colors(ui, p.right.is_some(), &mut [
+            (true, "Fur", &mut c.fur),
+            (p.own_cuff && !sewn, "Cuff", &mut c.cuff),
+            (p.pads, "Paw pads", &mut c.pads),
+            (hoof || p.has_claws(), if hoof { "Hooves" } else { "Claws" }, &mut c.claws),
+            (p.lining, "Lining", &mut c.lining),
+        ]);
+        swap_right(&mut p.right, had, on, c);
+        if ui.button("Reset the hand paws").on_hover_text("Style and colors stay").clicked() {
+            let d = HandPaws::default();
+            *p = HandPaws { on: true, style: p.style, worn: p.worn, color: p.color, cuff_color: p.cuff_color, pad_color: p.pad_color, claw_color: p.claw_color, lining_color: p.lining_color, right: p.right, ..d };
+        }
+        if let Some(n) = near {
+            self.look_near(n);
+        }
+    }
+
+    fn feet_boxes(&mut self, ui: &mut egui::Ui) {
+        let i = self.inch;
+        let (can, sewn) = (self.st.can_sew_feet(), self.st.feet_sewn());
+        let digi_suit = self.st.top.style.is_suit() && self.st.suit.digi;
+        let calf_suit = self.st.can_sew_feet();
+        let (mut fill_calf, mut pick) = (None, None);
+        let room = (paws::boot_most(&self.built.person.body) * 2.0).floor() / 2.0;
+        // where the left one goes over the middle, it stands in the right one
+        let touch = self.built.garments.iter().flat_map(|g| &g.panels).filter(|q| paws::is_paw(&q.name) && !paws::is_hand(&q.name) && q.name.ends_with(" L")).any(|q| q.p.iter().any(|v| v.x < -0.3));
+        let mut near = None;
+        let p = &mut self.st.paws.feet;
+        group(ui, "Feet paws", |ui| {
+            let mut style = p.style;
+            if row(ui, "Style", "", |ui| choose(ui, "foot_style", 190.0, &mut style, &FootStyle::ALL.map(|s| (s, s.label())))) {
+                pick = Some(style);
+            }
+            note(ui, match p.style {
+                FootStyle::Low => "One big round front with soft lines for the toes, and a boot that ends just above the ankle.",
+                FootStyle::Digitigrade => "One big round front with soft lines for the toes, and a tall boot that has the calf and the hock in it.",
+                FootStyle::Hooves => "One big round hoof, cloven in front, and a tall boot with a hock behind the ankle.",
+                FootStyle::Sock => "Soft and close to the foot, with a small round front and paw prints below. There is no foam inside.",
+            });
+            worn_row(ui, &mut p.worn, can, "They go over the end of the legs, and come off", "The legs and the paws become one piece");
+            near = look_row(ui, &[(Near::Foot, "Above"), (Near::Sole, "Below")]);
+            note(ui, "Made to the client's own feet: length, width and girths are on the left under Measurements, Feet.");
+        });
+        group(ui, "Shape", |ui| {
+            if !p.hoofed() {
+                row(ui, "Toes", "", |ui| pills(ui, &mut p.toes, &[(3, "3", ""), (4, "4", ""), (5, "5", "")]));
+            }
+            let sock = p.style == FootStyle::Sock;
+            let mut high = p.high.min(room);
+            if slide(ui, i, "Height", "How far they go up from the ankle", &mut high, 3.0..=room, Len).changed() {
+                p.high = high;
+            }
+            if sewn {
+                note(ui, "The legs of the suit end there, and are sewn to the paws.");
+            }
+            slide(ui, i, if p.hoofed() { "Hoof size" } else { "Front size" }, if p.hoofed() { "How thick the filling of the hoof is" } else { "How far the big round front stands out around the toes" }, &mut p.stuff, if sock { 0.3..=1.6 } else { 0.8..=4.0 }, Len);
+            if p.hoofed() {
+                slide(ui, i, "Cleft", "How deep the line between the two halves of the hoof is", &mut p.groove, 1.0..=6.0, Len);
+            } else {
+                slide(ui, i, "Toe lines", "How deep the lines between the toes are. The front stays one round piece", &mut p.groove, 0.3..=if sock { 1.2 } else { 2.0 }, Len);
+            }
+            slide(ui, i, "Around the foot", "How thick the filling beside and above the foot is", &mut p.around, if sock { 0.2..=1.4 } else { 1.2..=4.5 }, Len);
+            slide(ui, i, "Room inside", "More room for the foot, to wear a shoe inside", &mut p.room, 0.2..=2.5, Len);
+            if touch {
+                note(ui, "The two paws touch in this pose. To see them side by side, set Legs apart higher under Pose.");
+            }
+        });
+        // low paws have no calf, only a height
+        if p.style != FootStyle::Low {
+            group(ui, "Calf", |ui| {
+                if p.may_fill_calf() {
+                    let mut calf = p.calf;
+                    let none = if calf_suit { ("In the suit", "The calf is padded on the Padding tab, and goes into the paws with the leg") } else { ("None", "The paws follow the client's own calf") };
+                    if row(ui, "Filling", "", |ui| pills(ui, &mut calf, &[(false, none.0, none.1), (true, "In the feet paws", "The paws go up over the calf, with its foam in them. The suit has none there")])) {
+                        fill_calf = Some(calf);
+                    }
+                } else {
+                    note(ui, "The filling of the calf is in these paws, and the suit has none there.");
+                }
+                if p.fills_calf() {
+                    slide(ui, i, "Thickness", "Of the foam at the fullest place of the calf", &mut p.calf_fill, 0.0..=paws::CALF_MOST, Len);
+                }
+                if p.can_hock() {
+                    slide(ui, i, "Hock stands out", "0 % = none. Not needed when the suit's own padding has one", &mut p.hock, 0.0..=*HOCK_OUT.end(), Share);
+                    if p.has_hock() {
+                        slide(ui, i, "Hock height", "As a share of the inseam", &mut p.hock_high, HOCK_HIGH, Share);
+                        if digi_suit && !p.fills_calf() {
+                            note(ui, "The suit is digitigrade as well. Its padding goes into the boot, and the bigger of the two hocks shows.");
+                        }
+                    }
+                }
+            });
+        }
+        let cloth = if p.hoofed() { "Fabric" } else { "Fur" };
+        group(ui, "Sole", |ui| {
+            row(ui, "Made of", "", |ui| pills(ui, &mut p.sole, &[(Sole::Fur, cloth, "Soft, for indoors"), (Sole::Foam, "Foam pad", "Cut from a sheet of dense foam, such as EVA, and glued under the paw")]));
+            if p.sole == Sole::Foam {
+                slide(ui, i, "Thickness", "Of the foam sheet", &mut p.thick, 0.5..=4.0, Len);
+                row(ui, "Color", "", |ui| color_button(ui, &mut p.sole_color));
+            }
+            if p.style == FootStyle::Sock {
+                row(ui, "Paw prints", "One under each toe and a big one under the ball of the foot", |ui| color_button(ui, &mut p.pad_color));
+            } else if !p.hoofed() {
+                switch_row(ui, &mut p.pads, "Paw pads", "One under each toe and a big one under the ball of the foot", |ui| {
+                    color_button(ui, &mut p.pad_color);
+                });
+            }
+            if p.has_pads() {
+                if p.sole == Sole::Fur {
+                    slide(ui, i, "   Stuffing", "How far they stand out", &mut p.pad_stuff, 0.0..=1.5, Len);
+                }
+            }
+        });
+        if p.hoofed() {
+            group(ui, "Hooves", |ui| {
+                row(ui, "Made of", "", |ui| pills(ui, &mut p.hard, &[(false, "Fabric", "Pieces to sew, over foam"), (true, "3D print", "One hard shell for each foot. The fur is glued to its edge")]));
+                row(ui, "Color", "", |ui| color_button(ui, &mut p.hoof_color));
+            });
+        } else {
+            claw_box(ui, i, &mut p.claws, (&mut p.claw_len, &mut p.claw_tip), &mut p.claw_color);
+        }
+        group(ui, "Fabric", |ui| {
+            row(ui, "Boot", "", |ui| color_button(ui, &mut p.color));
+            if !p.hoofed() {
+                row(ui, if p.sole == Sole::Fur { "Toes and sole" } else { "Toes" }, "", |ui| color_button(ui, &mut p.toe_color));
+            }
+            slide(ui, i, "Pile length", "", &mut p.pile, 0.0..=6.0, Len);
+            switch_row(ui, &mut p.lining, "Lining", "A sock of its own inside, between the foot and the foam", |ui| {
+                color_button(ui, &mut p.lining_color);
+            });
+        });
+        let had = &mut self.st.kept.right_foot;
+        let mut c = p.right.or(*had).unwrap_or(p.colors());
+        let on = other_colors(ui, p.right.is_some(), &mut [
+            (true, "Boot", &mut c.fur),
+            (!p.hoofed(), if p.sole == Sole::Fur { "Toes and sole" } else { "Toes" }, &mut c.toes),
+            (p.has_pads(), "Paw pads", &mut c.pads),
+            (p.hoofed(), "Hooves", &mut c.hoof),
+            (p.sole == Sole::Foam, "Foam sole", &mut c.sole),
+            (p.has_claws(), "Claws", &mut c.claws),
+            (p.lining, "Lining", &mut c.lining),
+        ]);
+        swap_right(&mut p.right, had, on, c);
+        if p.has_filling() {
+            note(ui, "The foam inside is made the way that is set on the Filling tab: as parts to print or as pieces of sheet foam.");
+        } else {
+            note(ui, if p.shapes_leg() { "Stuff the toes lightly with pillow filling. The calf is made the way that is set on the Filling tab: to print, or from sheet foam." } else { "Stuff the toes lightly with pillow filling." });
+        }
+        if ui.button("Reset the feet paws").on_hover_text("Style and colors stay").clicked() {
+            let mut d = FeetPaws { on: true, worn: p.worn, color: p.color, toe_color: p.toe_color, pad_color: p.pad_color, hoof_color: p.hoof_color, sole_color: p.sole_color, claw_color: p.claw_color, lining_color: p.lining_color, right: p.right, ..FeetPaws::default() };
+            d.pick(p.style);
+            *p = d;
+        }
+        if let Some(s) = pick {
+            self.st.pick_foot(s);
+            if self.st.paws.feet.fills_calf() && self.st.top.style.is_suit() {
+                self.status = "The calves are filled in the feet paws now, and no longer in the suit.".into();
+            }
+        }
+        if let Some(on) = fill_calf {
+            self.st.fill_calf(on, room);
+            self.status = if on { "The calves are filled in the feet paws now, and no longer in the suit." } else { "The feet paws have no filling for the calves anymore." }.into();
+        }
+        if let Some(n) = near {
+            self.look_near(n);
         }
     }
 
@@ -240,6 +531,7 @@ impl FitApp {
     fn suit_options(&mut self, ui: &mut egui::Ui) {
         let i = self.inch;
         let room = neck_room(&self.built.person.body);
+        let sewn = self.st.feet_sewn();
         let s = &mut self.st.suit;
         let covers = s.covers;
         group(ui, "Fabric and fit", |ui| {
@@ -278,7 +570,9 @@ impl FitApp {
                     slide(ui, i, "Waistline", "Above (+) or below (-) the natural waist", &mut s.rise, -12.0..=8.0, Len);
                     row(ui, "Calves", "Without them the legs end just below the knee, to wear with tall feet paws", |ui| pills(ui, &mut s.calves, &[(true, "On", ""), (false, "Off", "")]));
                 }
-                if s.calves {
+                if sewn {
+                    note(ui, "The legs end at the feet paws that are sewn to them. How high those go is set on the Paws tab.");
+                } else if s.calves {
                     slide(ui, i, "Legs end", "Distance above the ankle", &mut s.leg_short, 0.0..=25.0, Len);
                 } else {
                     slide(ui, i, "Legs end", "Above (+) or below (-) the fullest part of the calf", &mut s.thigh_end, -10.0..=8.0, Len);
@@ -328,11 +622,15 @@ impl FitApp {
                 note(ui, "Nothing to color yet. Pick a garment on the Outfit tab.");
             }
         } else {
+            let sewn = self.st.feet_sewn();
+            // feet paws that are sewn on may go up over all of the leg markings
+            let over = sewn && self.st.suit.socks && self.st.padded_suit().marks_end(&self.built.person.body).is_none();
             let s = &mut self.st.suit;
             let covers = s.covers;
+            let mut main = false;
             group(ui, "Body", |ui| {
                 if row(ui, "Main color", "The whole suit, wherever there are no markings", |ui| color_button(ui, &mut s.color)) {
-                    self.st.tail.color = s.color;
+                    main = true;
                 }
                 if covers.legs() {
                     let help = if covers.body() { "A front panel from the throat to the crotch" } else { "A front panel from the waistline to the crotch" };
@@ -356,7 +654,7 @@ impl FitApp {
             }
             if covers.legs() {
                 group(ui, "Legs", |ui| {
-                    if !s.calves {
+                    if !s.calves && !sewn {
                         note(ui, "This suit ends below the knee, so there are no leg markings.");
                         return;
                     }
@@ -366,7 +664,13 @@ impl FitApp {
                     if s.socks {
                         slide(ui, i, "Height", "Share of the leg, from the ankle up", &mut s.sock_len, 0.1..=0.9, Share);
                     }
+                    if over {
+                        note(ui, "The feet paws go up as high as these markings. Set them higher to see them, or color the paws on the Paws tab.");
+                    }
                 });
+            }
+            if main {
+                self.st.color_tail();
             }
         }
         if self.st.tail.style != TailStyle::None {
@@ -374,30 +678,11 @@ impl FitApp {
         }
     }
 
-    /// Padding and tails need a suit to go under.
-    fn needs_suit(&mut self, ui: &mut egui::Ui) -> bool {
-        if self.st.top.style.is_suit() {
-            return false;
-        }
-        if card(ui, theme::MESSAGE, "Padding goes under a suit. The outfit now is loose clothing.", Some("Put on a fursuit")) {
-            self.wear(TopStyle::Fursuit);
-        }
-        true
-    }
-
     fn tab_padding(&mut self, ui: &mut egui::Ui) {
-        if self.needs_suit(ui) {
-            return;
-        }
         let i = self.inch;
+        let moved = self.st.calf_in_paws();
         let s = &mut self.st.suit;
-        group(ui, "Padding", |ui| {
-            row(ui, "Under the suit", "Off keeps all the values below", |ui| pills(ui, &mut s.padded, &[(true, "On", ""), (false, "Off", "The suit follows the client's own body")]));
-            note(ui, if s.padded { "Tick the pads you want. The numbers are the thickness at the fullest point; the edges run out to nothing." } else { "Off: no foam, and the legs keep their own shape." });
-        });
-        if !s.padded {
-            return;
-        }
+        note(ui, "Tick the pads you want. The numbers are the thickness at the fullest point; the edges run out to nothing.");
         for (g, title) in [(PadGroup::Chest, "Upper body"), (PadGroup::Arms, "Arms"), (PadGroup::Hips, "Belly, hips and seat")] {
             let fields: Vec<_> = Pads::FIELDS.iter().filter(|f| f.group == g && s.reaches(f.name)).collect();
             if fields.is_empty() {
@@ -420,12 +705,14 @@ impl FitApp {
         }
         let on = switch_group(ui, "Digitigrade legs", "Shaped like an animal's: the thigh leans forward and a hock stands out behind, so the leg reads as standing on its toes", s.digi, |ui| {
             for f in Pads::FIELDS.iter().filter(|f| f.group == PadGroup::Legs) {
-                if s.reaches(f.name) {
+                if s.reaches(f.name) && !(moved && f.name == "Calves") {
                     pad_row(ui, i, s, f);
                 }
             }
-            if !s.calves {
-                note(ui, "This suit ends below the knee, so there is no calf and no hock.");
+            if moved {
+                note(ui, "The calves are filled in the feet paws. Their thickness and the hock are on the Paws tab.");
+            } else if !s.calves {
+                note(ui, "This suit ends below the knee, so there is no calf and no hock. Digitigrade feet paws have both in them: pick them on the Paws tab.");
             } else if s.on.calves {
                 part(ui, "Hock");
                 slide(ui, i, "Stands out", "How far the backward-pointing ankle stands out. 100 % is the usual look", &mut s.digi_calf, HOCK_OUT, Share);
@@ -433,20 +720,20 @@ impl FitApp {
             }
         });
         if on != s.digi {
-            s.set_digi(on);
+            self.st.set_digi(on);
         }
     }
 
     /// How the pads and the tail are made, and what comes out of it.
     fn tab_filling(&mut self, ui: &mut egui::Ui) {
         let i = self.inch;
-        let pads = self.built.padding.solids.iter().any(|c| !c.tail);
+        let pads = self.built.padding.solids.iter().any(|c| c.is_pad());
         let none = self.built.padding.solids.is_empty();
         let f = &mut self.st.suit.filling;
         group(ui, "Make it from", |ui| {
             pills(ui, &mut f.make, &MAKES);
             if none {
-                note(ui, if self.st.tail.style != TailStyle::None && self.st.tail.empty { "There is nothing to fill: the tail is set to no filling on the Tail tab, and no pad is switched on under Padding." } else { NO_FILLING });
+                note(ui, if self.st.tail.style != TailStyle::None && self.st.tail.empty { "There is nothing to fill: the tail is set to no filling on the Tail tab, and there is no padding." } else { NO_FILLING });
             }
         });
         if none {
@@ -532,15 +819,7 @@ impl FitApp {
 
     fn tab_tail(&mut self, ui: &mut egui::Ui) {
         let i = self.inch;
-        group(ui, "Tail", |ui| {
-            row(ui, "Style", "", |ui| self.tail_list(ui));
-            if self.st.tail.style == TailStyle::None {
-                note(ui, "Works with every outfit, not only fursuits.");
-            }
-        });
-        if self.st.tail.style == TailStyle::None {
-            return;
-        }
+        group(ui, "Tail", |ui| row(ui, "Style", "", |ui| self.tail_list(ui)));
         let suit = self.st.top.style.is_suit() && self.st.suit.covers.legs();
         let t = &mut self.st.tail;
         group(ui, "Worn", |ui| {
@@ -552,9 +831,12 @@ impl FitApp {
         if t.belt || !suit {
             ui.checkbox(&mut t.cap, "Cap").on_hover_text("Closes the base with a round piece of canvas, so the filling stays in");
             if t.cap {
-                let mut on = t.loops > 0;
+                let before = t.loops;
+                let mut on = before > 0;
                 if ui.checkbox(&mut on, "Belt loop").on_hover_text("Straps sewn onto the cap for the belt to go through").changed() {
-                    t.loops = u32::from(on);
+                    let had = &mut self.st.kept.loops;
+                    t.loops = if on { had.take().unwrap_or(1) } else { 0 };
+                    *had = (!on).then_some(before);
                 }
                 if t.loops > 0 {
                     slide(ui, i, "   Belt width", "", &mut t.belt_width, 2.0..=10.0, Len);
@@ -624,9 +906,9 @@ impl FitApp {
     }
 
     fn tab_check(&mut self, ui: &mut egui::Ui) {
-        group(ui, "Girths", |ui| self.girths(ui));
         group(ui, "Fabric needed", |ui| self.fabric(ui));
         group(ui, "Seams", |ui| self.seams(ui));
+        fold_group(ui, "Girths", "The client, the avatar and the garment, measured around", |ui| self.girths(ui));
     }
 
     fn girths(&self, ui: &mut egui::Ui) {
@@ -698,6 +980,7 @@ impl FitApp {
                 let kind = match what {
                     Some("foam") => format!("{} thick", len_text(b.st.suit.filling.sheet, inch)),
                     Some(t) => t.into(),
+                    None if y.sheet > 0.0 => format!("foam, {} thick", len_text(y.sheet, inch)),
                     None if y.pile > 0.0 => format!("fur, {} pile", len_text(y.pile, inch)),
                     None => "no pile".into(),
                 };
@@ -750,7 +1033,7 @@ impl FitApp {
             // pieces too round for flat cloth
             let mut round: Vec<(&str, f32)> = Vec::new();
             for (p, f) in b.garments.iter().zip(&b.flats).flat_map(|(g, f)| g.panels.iter().zip(f)) {
-                if let Some(f) = f.as_ref().filter(|f| f.strain > 0.15) {
+                if let Some(f) = f.as_ref().filter(|f| f.strain > paws::most_give(&p.name)) {
                     round.push((&p.name, f.strain));
                 }
             }
@@ -797,13 +1080,17 @@ impl FitApp {
     /// A list of everything there is to export, with a box to tick for each.
     fn tab_export(&mut self, ui: &mut egui::Ui) {
         let b = &self.built;
-        let pads = b.padding.solids.iter().any(|c| !c.tail);
+        let pads = b.padding.solids.iter().any(|c| c.is_pad());
         let make = b.st.suit.filling.make;
-        let what = match (pads, b.padding.solids.iter().any(|c| c.tail)) {
-            (true, true) => "Padding and tail",
-            (false, true) => "Tail",
-            _ => "Padding",
+        let has = |f: fn(&crate::foam::Solid) -> bool| b.padding.solids.iter().any(f);
+        let what = [(pads, "padding"), (has(|c| c.tail), "tail"), (has(|c| c.paw), "feet")].iter().filter(|q| q.0).map(|q| q.1).collect::<Vec<_>>();
+        let mut what = match &what[..] {
+            [a, b, c] => format!("{a}, {b} and {c}"),
+            l => l.join(" and "),
         };
+        if let Some(c) = what.get_mut(0..1) {
+            c.make_ascii_uppercase();
+        }
         for g in Group::ALL {
             let items: Vec<Item> = Item::ALL.into_iter().filter(|i| i.group() == g && i.offered(b)).collect();
             let title = match g {
@@ -812,6 +1099,7 @@ impl FitApp {
                 Group::Garment => "Garment".into(),
                 Group::Padding => format!("{what} molds, {}", if make == Make::Print { "3D print" } else { "foam sheets" }),
                 Group::Liner => "Liner molds".into(),
+                Group::Hard => "Claws and hooves, 3D print".into(),
                 Group::Client => "Client and project".to_string(),
             };
             if g == Group::Liner && pads {
@@ -823,7 +1111,7 @@ impl FitApp {
                     }
                 });
             } else if g == Group::Pattern && items.is_empty() {
-                group(ui, &title, |ui| note(ui, "Nothing to send yet: the avatar has nothing on. Pick a top, a bottom or a tail first."));
+                group(ui, &title, |ui| note(ui, "Nothing to send yet: the avatar has nothing on. Pick a top, a bottom, a tail or paws first."));
             } else if !items.is_empty() {
                 group(ui, &title, |ui| {
                     tick_list(ui, &mut self.export_opt, &items);
@@ -879,7 +1167,7 @@ impl FitApp {
 }
 
 const MAKES: [(Make, &str, &str); 2] = [(Make::Print, "3D print", "Closed parts to print in a flexible material"), (Make::Foam, "Foam sheets", "Flat pieces to cut from sheet foam and glue together")];
-const NO_FILLING: &str = "There is nothing to fill yet. Switch on a pad under Padding, or pick a tail.";
+const NO_FILLING: &str = "There is nothing to fill yet. Put on padding, a tail or feet paws on the Outfit tab. Padding needs at least one pad on its own tab.";
 
 /// A drop-down list; true when another entry was picked.
 fn choose<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, width: f32, cur: &mut T, items: &[(T, &str)]) -> bool {
@@ -891,6 +1179,51 @@ fn choose<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, width: f32, cur: &mu
         }
     });
     *cur != was
+}
+
+/// Over the suit, or part of it.
+fn worn_row(ui: &mut egui::Ui, worn: &mut Worn, can: bool, over: &str, sewn: &str) {
+    if can {
+        row(ui, "Worn", "", |ui| pills(ui, worn, &[(Worn::Over, "On top", over), (Worn::Sewn, "Sewn into the suit", sewn)]));
+    } else {
+        note(ui, "On top, as a pair of its own. The outfit has nothing to sew them to.");
+    }
+}
+
+/// Buttons that move the camera.
+fn look_row(ui: &mut egui::Ui, at: &[(Near, &str)]) -> Option<Near> {
+    row(ui, "Look at it from", "", |ui| at.iter().filter(|a| ui.button(a.1).clicked()).last().map(|a| a.0))
+}
+
+/// Colors of the right paw that are switched off are kept for the next time.
+fn swap_right<T>(right: &mut Option<T>, kept: &mut Option<T>, on: bool, colors: T) {
+    if on {
+        (*right, *kept) = (Some(colors), None);
+    } else if right.is_some() {
+        (*right, *kept) = (None, Some(colors));
+    }
+}
+
+/// The right paw's own colors; true while it has them.
+fn other_colors(ui: &mut egui::Ui, on: bool, rows: &mut [(bool, &str, &mut [f32; 3])]) -> bool {
+    switch_group(ui, "Right paw in other colors", "The colors above are then only for the left paw", on, |ui| {
+        for (_, label, color) in rows.iter_mut().filter(|r| r.0) {
+            row(ui, label, "", |ui| color_button(ui, color));
+        }
+        note(ui, "The colors further up are those of the left paw.");
+    })
+}
+
+/// `shape`: how long they are, and how pointed.
+fn claw_box(ui: &mut egui::Ui, inch: bool, claws: &mut Claws, shape: (&mut f32, &mut f32), color: &mut [f32; 3]) {
+    group(ui, "Claws", |ui| {
+        pills(ui, claws, &Claws::ALL.map(|c| (c, c.label(), ["", "Stuffed and sewn on by hand. Pointed ones are one piece each, blunt ones two", "On a round plate that stays inside, behind the fur, with holes to sew it on. The fur lies in the groove above it"][c as usize])));
+        if *claws != Claws::None {
+            slide(ui, inch, "Length", "From the fur to the tip", shape.0, CLAW_LONG, Len);
+            slide(ui, inch, "Pointed", "0 % is blunt and round, 100 % as thin as a needle at its end", shape.1, 0.0..=1.0, Share);
+            row(ui, "Color", "", |ui| color_button(ui, color));
+        }
+    });
 }
 
 /// A pad's switch, and its thickness when it is on.

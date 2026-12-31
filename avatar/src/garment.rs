@@ -216,6 +216,8 @@ pub struct Fabric {
     pub color: [f32; 3],
     /// Fur pile length in cm (0 = no fur).
     pub pile: f32,
+    /// Thickness of a sheet of foam in cm (0 = cloth): cut without seam allowance.
+    pub sheet: f32,
 }
 
 /// One pattern piece: a patch of quads (triangles repeat their last corner).
@@ -349,6 +351,20 @@ pub struct OpenEdge {
     pub parts: Vec<EdgeRef>,
 }
 
+/// A line on a piece where something is sewn on top of it, such as a pad or a claw, or where it is
+/// cut open.
+#[derive(Clone, Debug)]
+pub struct Mark {
+    pub name: String,
+    pub panel: usize,
+    /// the same point at both ends if it goes all the way around
+    pub idx: Vec<usize>,
+    /// faces of the piece that are covered
+    pub under: Vec<u32>,
+    /// an opening: nothing lies here, the cloth is cut along the line
+    pub cut: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Garment {
     pub name: String,
@@ -356,6 +372,7 @@ pub struct Garment {
     pub seams: Vec<Seam>,
     pub edges: Vec<OpenEdge>,
     pub fabrics: Vec<Fabric>,
+    pub marks: Vec<Mark>,
 }
 
 /// Garment welded into one mesh: vertices shared across seams.
@@ -368,6 +385,12 @@ pub struct Welded {
 }
 
 impl Garment {
+    /// Where the outside is cut open, as lines on its pieces.
+    pub fn slits(&self) -> Vec<(usize, &[usize])> {
+        let marks = self.marks.iter().filter(|m| m.cut).map(|m| (m.panel, &m.idx[..]));
+        let edges = self.edges.iter().filter(|e| e.name.contains(" slit")).flat_map(|e| e.parts.iter().take(1)).map(|p| (p.panel, &p.idx[..]));
+        marks.chain(edges).filter(|q| !self.panels[q.0].name.contains(" lining")).collect()
+    }
     /// Smooth the cloth a little and keep every point outside the avatar.
     fn settle(&mut self, body: &Body, legs: bool) {
         // sewn first, so both edges of a seam move together
@@ -424,6 +447,9 @@ impl Garment {
         for q in &w.faces {
             let v = q.map(|i| w.pos[i as usize]);
             let n = (v[2] - v[0]).cross(v[3] - v[1]);
+            // a long narrow face, such as where a coarse net is sewn to a fine one, says little about the surface
+            let long = (0..4).map(|k| (v[(k + 1) % 4] - v[k]).len()).fold((v[2] - v[0]).len(), f32::max);
+            let n = n * (n.len() / (long * long).max(1e-9)).powi(2);
             for &i in q {
                 nrm[i as usize] += n;
             }
@@ -807,7 +833,7 @@ pub fn neighbours(n: usize, faces: &[[u32; 4]]) -> Vec<Vec<u32>> {
 }
 
 /// Order loose edges into continuous lines.
-fn chains(mut es: Vec<(u32, u32)>) -> Vec<Vec<u32>> {
+pub fn chains(mut es: Vec<(u32, u32)>) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     while !es.is_empty() {
         let mut deg: std::collections::HashMap<u32, usize> = Default::default();
@@ -1017,7 +1043,7 @@ pub fn build_top(b: &Body, p: &TopParams) -> Option<Garment> {
     let h = HALF;
     let n3 = N_ARMHOLE;
 
-    let mut g = Garment { name: p.style.label().into(), panels: vec![front, back], seams: vec![], edges: vec![], fabrics: vec![Fabric { name: "Main fabric".into(), color: p.color, pile: 0.0 }] };
+    let mut g = Garment { name: p.style.label().into(), panels: vec![front, back], seams: vec![], edges: vec![], fabrics: vec![Fabric { name: "Main fabric".into(), color: p.color, pile: 0.0, sheet: 0.0 }], marks: vec![] };
     let (f, bk) = (&g.panels[0], &g.panels[1]);
     let mut seams = Vec::new();
     let mut edges = vec![
@@ -1163,7 +1189,7 @@ fn build_skirt(b: &Body, p: &BottomParams) -> Garment {
         OpenEdge { name: "Waistline".into(), parts: vec![EdgeRef { panel: 0, idx: f.row(tr, 0, cols - 1) }, EdgeRef { panel: 1, idx: bk.row(tr, 0, cols - 1) }] },
         OpenEdge { name: "Hem".into(), parts: vec![EdgeRef { panel: 0, idx: f.row(0, 0, cols - 1) }, EdgeRef { panel: 1, idx: bk.row(0, 0, cols - 1) }] },
     ];
-    let mut g = Garment { name: "Skirt".into(), panels: vec![f, bk], seams, edges, fabrics: vec![Fabric { name: "Main fabric".into(), color: p.color, pile: 0.0 }] };
+    let mut g = Garment { name: "Skirt".into(), panels: vec![f, bk], seams, edges, fabrics: vec![Fabric { name: "Main fabric".into(), color: p.color, pile: 0.0, sheet: 0.0 }], marks: vec![] };
     g.settle(b, true);
     g.orient(b);
     g
@@ -1234,7 +1260,7 @@ fn build_trousers(b: &Body, p: &BottomParams) -> Garment {
         OpenEdge { name: "Hem L".into(), parts: vec![EdgeRef { panel: 0, idx: fl.row(0, 0, c1) }, EdgeRef { panel: 1, idx: fl.row(0, 0, c1) }] },
         OpenEdge { name: "Hem R".into(), parts: vec![EdgeRef { panel: 2, idx: fl.row(0, 0, c1) }, EdgeRef { panel: 3, idx: fl.row(0, 0, c1) }] },
     ];
-    let mut g = Garment { name: p.style.label().into(), panels: vec![fl, bl, fr, br], seams, edges, fabrics: vec![Fabric { name: "Main fabric".into(), color: p.color, pile: 0.0 }] };
+    let mut g = Garment { name: p.style.label().into(), panels: vec![fl, bl, fr, br], seams, edges, fabrics: vec![Fabric { name: "Main fabric".into(), color: p.color, pile: 0.0, sheet: 0.0 }], marks: vec![] };
     g.settle(b, false);
     g.orient(b);
     g

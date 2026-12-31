@@ -6,6 +6,7 @@ use crate::export::{self, ExportOptions, Item};
 use crate::fmt_name;
 use crate::geom::*;
 use crate::link::{self, Link};
+use crate::paws;
 use crate::pieces::{Hot, Shown, Turntable, tag};
 use crate::project::{self, Built, Opened, Packer, Setup, State, Worker, base_name, build};
 use crate::render::{self, Camera, DrawMesh, Line3, SOLID};
@@ -31,9 +32,19 @@ pub enum Tab {
     Colors,
     Padding,
     Tail,
+    Paws,
     Filling,
     Check,
     Export,
+}
+
+/// What to look at from nearby.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Near {
+    Hand,
+    Palm,
+    Foot,
+    Sole,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,6 +77,9 @@ pub struct Asking {
     pub to: Result<&'static str, &'static str>,
 }
 
+/// Hands are shown like this at first: comfortably open, as one holds them up.
+pub const OPEN_HAND: f32 = crate::paws::EASY_OPEN;
+
 pub struct FitApp {
     pub st: State,
     pub built: Built,
@@ -86,6 +100,11 @@ pub struct FitApp {
     pub cam: Camera,
     pub layers: Layers,
     pub tab: Tab,
+    /// the tail that was taken off, to put it on again
+    /// the Paws tab shows the feet, not the hands
+    pub on_feet: bool,
+    /// how far the hands in hand paws are shown open: 1 = as wide as the paws are cut
+    pub open_hand: f32,
     pub inch: bool,
     pub hovered_tape: Option<&'static str>,
     pub selected_seam: Option<(usize, usize)>,
@@ -124,7 +143,7 @@ pub struct FitApp {
 }
 
 pub fn default_cam(h: f32) -> Camera {
-    Camera { yaw: 0.55, pitch: 0.06, dist: 2.05 * h, target: v3(0.0, h * 0.50, 0.0), fov: 30f32.to_radians() }
+    Camera { yaw: 0.55, pitch: 0.06, dist: 2.05 * h, target: v3(0.0, h * 0.50, 0.0), fov: 30f32.to_radians(), clip: render::FAR, close: render::FAR }
 }
 
 impl FitApp {
@@ -149,6 +168,8 @@ impl FitApp {
             redo: vec![],
             layers: Layers { avatar: true, padding: false, garments: true, seams: true, fur: false, tapes: false, panels: false, see_through: false },
             tab: Tab::Outfit,
+            on_feet: false,
+            open_hand: OPEN_HAND,
             inch: args.inch,
             hovered_tape: None,
             selected_seam: None,
@@ -177,15 +198,10 @@ impl FitApp {
             leaving: false,
             file: None,
         };
-        if let Some(y) = args.yaw {
-            app.cam.yaw = y;
+        if let Some(o) = args.open {
+            app.open_hand = o.clamp(0.0, 1.0);
         }
-        if let Some(d) = args.dist {
-            app.cam.dist = d;
-        }
-        if let Some(ty) = args.ty {
-            app.cam.target.y = ty;
-        }
+        app.built.open_hands(app.open_hand);
         for l in args.show.iter().flat_map(|s| s.split(',')) {
             match l {
                 "padding" => app.layers.padding = true,
@@ -205,17 +221,34 @@ impl FitApp {
                 "colors" => app.tab = Tab::Colors,
                 "pads" => app.tab = Tab::Padding,
                 "tail" => app.tab = Tab::Tail,
+                "paws" => app.tab = Tab::Paws,
+                "hand" => app.look_near(Near::Hand),
+                "palm" => app.look_near(Near::Palm),
+                "foot" => app.look_near(Near::Foot),
+                "sole" => app.look_near(Near::Sole),
                 "filling" => app.tab = Tab::Filling,
                 "check" => app.tab = Tab::Check,
                 "export" => app.tab = Tab::Export,
                 _ => {}
             }
         }
+        if let Some(y) = args.yaw {
+            app.cam.yaw = y;
+        }
+        if let Some(d) = args.dist {
+            app.cam.dist = d;
+        }
+        if let Some(ty) = args.ty {
+            app.cam.target.y = ty;
+        }
         if app.from_pattern() {
             app.export_opt = ExportOptions::only_send();
             app.status = "Opened from Ferret Pattern. When the outfit is ready, send it from the Export tab.".into();
         }
         app.open_from_pattern();
+        if app.tab == Tab::Paws {
+            app.on_feet |= !app.st.paws.hands.on;
+        }
         if app.return_to.is_some() {
             app.status = "Opened from the pattern app. Adjust the garment, then send it back from the Export tab.".into();
         }
@@ -242,6 +275,7 @@ impl FitApp {
                 Ok(b) => {
                     self.packer.stop();
                     self.built = *b;
+                    self.built.open_hands(self.open_hand);
                     self.failed = None;
                     self.serial += 1;
                     if let Some((g, s)) = self.selected_seam {
@@ -700,6 +734,31 @@ impl FitApp {
         self.cam = Camera { yaw, pitch: 0.03, ..default_cam(self.st.m.height) };
     }
 
+    /// Go near one of the paws.
+    pub fn look_near(&mut self, n: Near) {
+        let hand = matches!(n, Near::Hand | Near::Palm);
+        self.on_feet = !hand;
+        let mine = |name: &str| paws::is_paw(name) && paws::is_hand(name) == hand && name.ends_with(" L");
+        let pts = || self.built.garments.iter().flat_map(|g| &g.panels).filter(|p| mine(&p.name)).flat_map(|p| &p.p);
+        let (lo, hi) = pts().fold((v3(1e9, 1e9, 1e9), v3(-1e9, -1e9, -1e9)), |(a, b), p| (v3(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)), v3(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))));
+        if lo.x > hi.x {
+            return;
+        }
+        let target = (lo + hi) * 0.5;
+        let far = pts().map(|p| (*p - target).len()).fold(0.0, f32::max);
+        let up = self.built.person.body.hand_frame.up;
+        let from = match n {
+            // (straight on, so that a line that is level looks level)
+            Near::Hand => up,
+            Near::Palm => -up,
+            Near::Foot => v3(0.55, 0.42, 1.0),
+            Near::Sole => v3(0.12, -1.0, 0.30),
+        }
+        .norm();
+        let dist = (far * 4.3).max(60.0);
+        self.cam = Camera { yaw: from.x.atan2(from.z), pitch: from.y.asin(), dist, target, clip: far * 1.5, close: dist, ..self.cam };
+    }
+
     // ------------------------------------------------------------ 3D view
 
     /// The camera, seeing more in a tall and narrow view so that the arms stay in the picture.
@@ -713,7 +772,7 @@ impl FitApp {
         let w = (size.x * ppp).round().max(16.0) as usize;
         let h = (size.y * ppp).round().max(16.0) as usize;
         let ss = if interacting { 1 } else { 2 };
-        let key = format!("{w}x{h}x{ss} {:?} {:?} {:?} {:?} {:?} {}", self.cam, self.layers, self.hovered_tape, self.selected_seam, self.pointed(), self.serial);
+        let key = format!("{w}x{h}x{ss} {} {:?} {:?} {:?} {:?} {:?} {}", self.open_hand, self.cam, self.layers, self.hovered_tape, self.selected_seam, self.pointed(), self.serial);
         if key == self.render_key && self.tex.is_some() {
             return;
         }
@@ -726,12 +785,13 @@ impl FitApp {
         let b = &self.built;
         let mut meshes = Vec::new();
         if l.avatar {
-            meshes.push(DrawMesh { mesh: &b.person.mesh, cloth: false, shininess: 0.10, cover: SOLID, behind: 0.0 });
+            meshes.push(DrawMesh { mesh: &b.skin, cloth: false, shininess: 0.10, cover: SOLID, behind: 0.0 });
         }
         if l.padding {
             meshes.push(DrawMesh { mesh: &b.pads_mesh, cloth: false, shininess: 0.0, cover: if l.see_through && l.avatar { 0b0110 } else { SOLID }, behind: if l.garments && !l.see_through { 1.0 } else { 0.0 } });
         }
         if l.garments {
+            meshes.push(DrawMesh { mesh: &b.hard_mesh, cloth: false, shininess: 0.35, cover: SOLID, behind: 0.0 });
             for v in &b.views {
                 meshes.push(DrawMesh { mesh: &v.mesh, cloth: true, shininess: 0.03, cover: if !l.see_through { SOLID } else if l.padding { 0b0001 } else { 0b0011 }, behind: 0.0 });
             }
@@ -741,7 +801,7 @@ impl FitApp {
             let t = i as f32 * 20.0;
             let grey = [0x55; 3];
             let (cx, cz) = if i == 0 { ([0x4a, 0x7a, 0x3a], [0x9a, 0x3f, 0x3a]) } else { (grey, grey) };
-            for (a, b, color) in [(v3(t, 0.0, -120.0), v3(t, 0.0, 120.0), cx), (v3(-120.0, 0.0, t), v3(120.0, 0.0, t), cz)] {
+            for (a, b, color) in [(v3(t, b.ground, -120.0), v3(t, b.ground, 120.0), cx), (v3(-120.0, b.ground, t), v3(120.0, b.ground, t), cz)] {
                 lines.push(Line3 { a, b, color, width: 1.0, dash: 0.0, bias: 0.3 });
             }
         }
@@ -758,6 +818,10 @@ impl FitApp {
                     for p in s.pts.windows(2) {
                         lines.push(Line3 { a: p[0], b: p[1], color: if sel { SELECT } else { SEAM }, width: if sel { 3.0 } else { 1.5 }, dash: 0.0, bias });
                     }
+                }
+                for s in &v.slits {
+                    let color = if s.dark { [0xd8; 3] } else { [0x16, 0x12, 0x12] };
+                    lines.extend(s.pts.windows(2).map(|p| Line3 { a: p[0], b: p[1], color, width: 4.0, dash: 0.0, bias: if fur { 1.4 } else { 0.6 } }));
                 }
             }
         }
@@ -778,7 +842,7 @@ impl FitApp {
         if open {
             lines.extend(b.padding.foam.joins.iter().map(|&[a, b]| Line3 { a, b, color: [0x6b, 0x4a, 0x1c], width: 1.5, dash: 0.0, bias: 0.8 }));
         }
-        for (k, pts) in &b.person.tapes {
+        for (k, pts) in &b.tapes {
             let hot = self.hovered_tape == Some(*k);
             if !l.tapes && !hot {
                 continue;
@@ -907,20 +971,28 @@ impl FitApp {
                 let tick = |ui: &mut egui::Ui, on: &mut bool, name: &str, help: &str| ui.checkbox(on, name).on_hover_text(help);
                 theme::note(ui, "Show");
                 tick(ui, &mut l.avatar, "Avatar", "The client's body");
-                if tick(ui, &mut l.padding, "Padding", "The filling between body and suit. See-through comes on with it, or the suit would hide it").clicked() {
-                    l.see_through |= l.padding && l.garments;
-                }
                 tick(ui, &mut l.garments, "Garment", "The outfit");
                 ui.separator();
                 theme::note(ui, "On the garment");
                 tick(ui, &mut l.seams, "Seams", "Where the pieces are sewn together");
-                tick(ui, &mut l.fur, "Fur", "The pile, with the direction it lies in");
-                tick(ui, &mut l.see_through, "See-through", "Look through the garment at the padding and the body");
                 tick(ui, &mut l.panels, "Pieces", "One color per pattern piece");
                 ui.separator();
                 theme::note(ui, "On the body");
                 tick(ui, &mut l.tapes, "Tape lines", "Where every measurement is taken");
             });
+            // what is switched all the time is always in reach
+            let l = &mut self.layers;
+            let quick = |ui: &mut egui::Ui, on: &mut bool, name: &str, help: &str| {
+                let b = egui::Button::new(name);
+                let r = ui.add(if *on { b.selected(true) } else { b.fill(Color32::from_gray(0x46)) }).on_hover_text(help);
+                *on ^= r.clicked();
+                r
+            };
+            if quick(ui, &mut l.padding, "Filling", "The filling between body and suit. See-through comes on with it, or the suit would hide it").clicked() {
+                l.see_through |= l.padding && l.garments;
+            }
+            quick(ui, &mut l.fur, "Fur", "The pile, with the direction it lies in");
+            quick(ui, &mut l.see_through, "See-through", "Look through the garment at the filling and the body");
             for (name, r) in [("menu-file", file.response), ("menu-edit", edit.response), ("menu-view", view.response), ("menu-visibility", seen)] {
                 if self.open_menu.as_deref() == Some(name) {
                     egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&r));

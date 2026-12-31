@@ -68,6 +68,25 @@ pub fn switch_group(ui: &mut egui::Ui, title: &str, help: &str, on: bool, add: i
     now
 }
 
+/// A group that opens when its heading is clicked, and is closed at first.
+pub fn fold_group(ui: &mut egui::Ui, title: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let id = ui.make_persistent_id(("fold", title));
+    let was = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let mut open = was;
+    let head = |ui: &mut egui::Ui| {
+        let (_, arrow) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::click());
+        egui::collapsing_header::paint_default_icon(ui, if was { 1.0 } else { 0.0 }, &arrow);
+        let name = ui.add(egui::Label::new(RichText::new(title).strong().color(Color32::WHITE)).selectable(false).sense(egui::Sense::click())).on_hover_text(help);
+        let rest = ui.allocate_response(Vec2::new(ui.available_width(), 14.0), egui::Sense::click());
+        open ^= arrow.clicked() || name.clicked() || rest.clicked();
+    };
+    frame(ui, head, was.then_some(add));
+    if open != was {
+        ui.data_mut(|d| d.insert_temp(id, open));
+        ui.ctx().request_repaint();
+    }
+}
+
 fn frame<H, R>(ui: &mut egui::Ui, head: impl FnOnce(&mut egui::Ui) -> H, add: Option<impl FnOnce(&mut egui::Ui) -> R>) -> Option<R> {
     ui.add_space(2.0);
     let r = egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0, EDGE)).corner_radius(5).show(ui, |ui| {

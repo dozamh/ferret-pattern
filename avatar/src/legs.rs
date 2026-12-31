@@ -19,16 +19,21 @@ pub struct LegPads {
     pub hock: f32,
     /// a leg without a calf: the thigh runs out at this height (cm)
     pub end: Option<f32>,
+    /// the calf is in feet paws that are sewn to the leg at this height (cm), and has its whole
+    /// shape below that
+    pub boots: Option<f32>,
     /// the filling goes all the way around the leg, and is at least this thick there (cm)
     pub least: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Part {
     /// thickness (cm) at the fullest place
     pub t: f32,
     /// strength of the digitigrade shape, 0 = a human leg
     pub digi: f32,
+    /// the pad is only behind and beside the leg, with a wall this thick (cm) in front
+    pub front: Option<f32>,
 }
 
 /// Foam thickness by height and angle (0 = front, a quarter turn = outside).
@@ -96,8 +101,12 @@ fn thigh(q: &Part, a: f32, u: f32) -> Sides {
     Sides(s)
 }
 
-/// From the bend of the knee over the calf or the hock into the foot.
-fn calf(q: &Part, a: f32, hock: f32, u: f32) -> Sides {
+/// Where a calf has run out above.
+const CALF_END: f32 = 1.12;
+
+/// From the bend of the knee over the calf or the hock into the foot. It has run out at `end`.
+fn calf(q: &Part, a: f32, hock: f32, u: f32, end: f32) -> Sides {
+    let (at, a) = (a, if a > 0.0 { a * CALF_END / end } else { a });
     let mut s = [
         q.t * keys([(-0.15, 0.10), (0.10, 0.18), (0.45, 0.48), (0.72, 0.50), (0.95, 0.20), (1.12, 0.0)], a),
         q.t * keys([(-0.15, 0.10), (0.10, 0.18), (0.42, 0.62), (0.66, 0.70), (0.92, 0.26), (1.12, 0.0)], a),
@@ -107,12 +116,15 @@ fn calf(q: &Part, a: f32, hock: f32, u: f32) -> Sides {
     if q.digi > 0.0 {
         let k = q.digi * u;
         // a round hock high up behind, straight down from there to the heel
-        let x = if a > hock { (a - hock) / (1.04 - hock) } else { (a - hock) / (hock + 0.15) };
+        let x = if at > hock { (at - hock) / (end - 0.08 - hock).max(0.1) } else { (at - hock) / (hock + 0.15) };
         s[2] += k * keys([(-1.0, 0.8), (-0.70, 3.0), (-0.38, 6.0), (-0.12, 7.8), (0.0, 8.0), (0.16, 7.6), (0.42, 5.3), (0.70, 2.0), (1.0, 0.0)], x);
         // in front the shin runs out into the foot
         s[0] += k * keys([(-0.15, 2.0), (0.04, 2.4), (0.20, 1.8), (0.40, 0.6), (0.60, 0.0)], a);
         s[1] += k * 0.9 * keys([(-1.0, 0.2), (-0.4, 0.8), (0.1, 1.0), (0.6, 0.5), (1.0, 0.0)], x);
         s[3] += k * 0.7 * keys([(-1.0, 0.2), (-0.4, 0.8), (0.1, 1.0), (0.6, 0.5), (1.0, 0.0)], x);
+    }
+    if q.front.is_some() {
+        s[0] = 0.0;
     }
     Sides(s)
 }
@@ -141,7 +153,10 @@ impl LegFoam {
         let rows = ((y1 - y0) / 0.7).ceil() as usize + 1;
         let dy = (y1 - y0) / (rows - 1) as f32;
         let level = |y: f32| if y < lm.knee { (y - lm.ankle) / (lm.knee - lm.ankle) } else { 1.0 + (y - lm.knee) / (lm.crotch - lm.knee) };
-        let hock = level(p.hock).clamp(0.12, 0.85);
+        let boots = p.boots.map(level);
+        // a thigh above the boots goes over into the calf, else that ends with them
+        let end = boots.map_or(CALF_END, |b| (b + if p.thigh.is_some() { 0.22 } else { 0.04 }).clamp(0.30, CALF_END));
+        let hock = level(p.hock).min(end - 0.35).clamp(0.12, 0.85);
         // without a calf the thigh goes under the knee and has run out where the suit ends
         let low = p.end.map_or(LOW, |e| level(e + 0.8).clamp(LOW, 0.92));
         const TOP: f32 = 1.30;
@@ -154,12 +169,15 @@ impl LegFoam {
         let t: Vec<f32> = (0..rows)
             .flat_map(|i| {
                 let a = level(y0 + dy * i as f32);
-                let (up, down) = (p.thigh.map_or(Sides::default(), |q| thigh(&q, own(a), u)), p.calf.map_or(Sides::default(), |q| calf(&q, a, hock, u)));
+                let (up, down) = (p.thigh.map_or(Sides::default(), |q| thigh(&q, own(a), u)), p.calf.map_or(Sides::default(), |q| calf(&q, a, hock, u, end)));
                 let s = Sides(std::array::from_fn(|k| up.0[k] + down.0[k]));
                 let leg = 1.0 - smoothstep(1.55, 1.95, a);
                 // a thigh of its own is closed from the knee up, and a calf everywhere
-                let closed = p.thigh.map_or(0.0, |_| smoothstep(0.84, 1.03, a) * (1.0 - smoothstep(1.90, 2.10, a))).max(p.calf.map_or(0.0, |_| 1.0 - smoothstep(0.98, 1.10, a)));
-                let ring = p.least * closed;
+                let from = boots.map_or(0.84, |b| (b - 0.19).min(0.84));
+                // (paws have a front of their own, below the padding of the suit)
+                let wall = p.calf.and_then(|q| q.front).map_or(p.least, |w| lerp(w, p.least, boots.map_or(0.0, |b| smoothstep(b - 0.30, b, a))));
+                let closed = p.thigh.map_or(0.0, |_| smoothstep(from, from + 0.19, a) * (1.0 - smoothstep(1.90, 2.10, a))).max(p.calf.map_or(0.0, |_| 1.0 - smoothstep(end - 0.14, end - 0.02, a)));
+                let ring = wall * closed;
                 let hip = smoothstep(1.50, 2.05, a);
                 let (bare, plain) = (&bare, &plain);
                 let middle = body.leg.center(y0 + dy * i as f32).0;

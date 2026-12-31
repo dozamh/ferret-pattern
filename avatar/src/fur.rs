@@ -59,7 +59,11 @@ pub fn strands(g: &Garment, view: &Mesh, most: usize) -> Vec<Strand> {
         base = here.end;
         if furry(pi) {
             let f = &g.fabrics[p.fabric];
-            out.extend(grow(&p.faces, &view.pos[here.clone()], &view.nrm[here], &|i| p.flow[i], f.color, f.pile, dense, pi as u32));
+            // none grows under what is sewn on top
+            let mut under: Vec<u32> = g.marks.iter().filter(|m| m.panel == pi).flat_map(|m| &m.under).copied().collect();
+            under.sort_unstable();
+            let faces: Vec<[u32; 4]> = p.faces.iter().enumerate().filter(|q| under.binary_search(&(q.0 as u32)).is_err()).map(|q| *q.1).collect();
+            out.extend(grow(&faces, &view.pos[here.clone()], &view.nrm[here], &|i| p.flow[i], f.color, f.pile, dense, pi as u32));
         }
     }
     out

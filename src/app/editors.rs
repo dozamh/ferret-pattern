@@ -549,10 +549,12 @@ impl App {
     fn draw_mesh(&self, painter: &egui::Painter, rect: Rect, proj: &Proj, front: &[bool], hover_piece: Option<usize>) {
         let m = &self.mesh;
         let basis = self.cam.basis();
+        let layers = self.layers();
+        let under = |t: usize| self.layer_of(&layers, t) as f64 * 2.0;
         let mut order: Vec<(f64, usize)> = Vec::with_capacity(m.tris.len());
         for (t, tri) in m.tris.iter().enumerate() {
             if let (Some(a), Some(b), Some(c)) = (proj[tri[0]], proj[tri[1]], proj[tri[2]]) {
-                order.push(((a.1 + b.1 + c.1) / 3.0, t));
+                order.push(((a.1 + b.1 + c.1) / 3.0 + under(t), t));
             }
         }
         // faces turned away first (they are always behind a front face of the same surface),
@@ -669,6 +671,28 @@ impl App {
         painter.add(Shape::mesh(out));
     }
 
+    /// How many layers of cloth lie close over each face of what came from Ferret Fit, as a paw
+    /// over its lining over the sleeve. Faces are painted far to near, and layers a few
+    /// millimeters apart would come through each other.
+    pub(super) fn layers(&self) -> Arc<Vec<u8>> {
+        if self.fit.is_none() {
+            return Default::default();
+        }
+        let key = Arc::as_ptr(&self.surf) as usize;
+        if let Some((k, l)) = &*self.layer_cache.borrow() {
+            if *k == key {
+                return l.clone();
+            }
+        }
+        let l = Arc::new(layers_over(&self.surf));
+        *self.layer_cache.borrow_mut() = Some((key, l.clone()));
+        l
+    }
+
+    fn layer_of(&self, layers: &[u8], t: usize) -> u8 {
+        self.cs.poly_base.get(self.mesh.tri_poly[t]).and_then(|&p| layers.get(p)).copied().unwrap_or(0)
+    }
+
     /// Smoothed normal at each triangle corner: the faces around the corner that bend less than
     /// 60° from this one are averaged (sharper creases stay crisp). Kept until the model changes.
     fn corner_normals(&self) -> std::cell::Ref<'_, (u64, Vec<[[f32; 3]; 3]>)> {
@@ -761,8 +785,15 @@ impl App {
             return;
         }
         let basis = self.cam.basis();
+        let layers = self.layers();
         for (ii, line) in &self.grain_lines {
             let selected = self.isl_sel.get(*ii).copied().unwrap_or(false);
+            // a lining shows its arrow only when it is picked
+            if let Some(isl) = self.islands.get(*ii).filter(|_| !selected && !layers.is_empty()) {
+                if isl.tris.iter().filter(|&&t| self.layer_of(&layers, t) > 0).count() * 2 > isl.tris.len() {
+                    continue;
+                }
+            }
             let ink = if selected { C_SEL } else { Color32::from_rgb(0xf4, 0xf4, 0xf4) };
             // a face seen from the side is as good as hidden
             let seen: Vec<Option<Pos2>> = line
@@ -853,6 +884,7 @@ impl App {
 
     fn draw_letters3d(&self, painter: &egui::Painter, proj: &Proj, front: &[bool]) {
         let m = &self.mesh;
+        let layers = self.layers();
         for c in &self.chains {
             if c.edges.is_empty() {
                 continue;
@@ -861,7 +893,7 @@ impl App {
             if !self.show_seams && !self.cs.seam_tags().any(|x| x == (e, Tag::Marking)) {
                 continue;
             }
-            if !m.edge_tris[e].iter().any(|&t| front[t]) {
+            if !m.edge_tris[e].iter().any(|&t| front[t] && self.layer_of(&layers, t) == 0) {
                 continue;
             }
             let [a, b] = m.edges[e];
@@ -1808,6 +1840,40 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+}
+
+/// For each polygon: how many others that look the same way are less than 4.5 cm above it.
+pub(super) fn layers_over(s: &crate::surface::Surf) -> Vec<u8> {
+    let m = &s.mesh;
+    let above = |c: mesh::V3, n: mesh::V3| -> u8 {
+        let (mut up, mut found) = (0.002, 0);
+        while let Some((d, q)) = s.ray(mesh::add(c, mesh::scale(n, up)), n) {
+            up += d + 0.002;
+            if up > 4.5 || found == 3 || mesh::dot(m.tri_normal[q.tri], n) < 0.3 {
+                break;
+            }
+            found += 1;
+        }
+        found
+    };
+    let one = |p: usize| -> u8 {
+        let c = m.polys[p].iter().fold([0.0; 3], |c, &v| mesh::add(c, m.pos[v]));
+        let c = mesh::scale(c, 1.0 / m.polys[p].len().max(1) as f64);
+        let n = m.poly_normal(p);
+        // (one that is only partly covered as well)
+        m.polys[p].iter().map(|&v| mesh::add(mesh::scale(m.pos[v], 0.85), mesh::scale(c, 0.15))).chain([c]).map(|q| above(q, n)).max().unwrap_or(0)
+    };
+    let n = m.polys.len();
+    let threads = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4).clamp(1, 8);
+    let mut out = vec![0u8; n];
+    let part = n.div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        for (i, o) in out.chunks_mut(part).enumerate() {
+            let one = &one;
+            sc.spawn(move || o.iter_mut().enumerate().for_each(|(k, x)| *x = one(i * part + k)));
+        }
+    });
+    out
 }
 
 pub(super) fn save_image(img: &egui::ColorImage, path: &std::path::Path) {

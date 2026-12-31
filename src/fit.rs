@@ -160,7 +160,9 @@ pub fn save_text(f: &Fit, base: &Mesh) -> String {
         }
     }
     for (key, c) in &f.seams {
-        let _ = writeln!(s, "fitseam {} {key}", c.closed as u8);
+        // 0 and 1: seams; 2 and 3: lines that are only marked
+        let marked = 2 * (c.role == crate::drawn::CurveRole::Marking) as u8;
+        let _ = writeln!(s, "fitseam {} {key}", c.closed as u8 + marked);
         for p in &c.pts {
             let _ = writeln!(s, "fitpt {} {} {} {}", p.tri, p.bary[0], p.bary[1], p.bary[2]);
         }
@@ -204,8 +206,9 @@ pub fn load_text(text: &str, base: &Mesh) -> Option<Fit> {
             }
             "fitseam" => {
                 let (closed, key) = rest.split_once(' ')?;
-                let mut c = Curve::new(crate::drawn::CurveRole::Seam, 0);
-                c.closed = closed == "1";
+                let kind: u8 = closed.parse().ok()?;
+                let mut c = Curve::new(if kind > 1 { crate::drawn::CurveRole::Marking } else { crate::drawn::CurveRole::Seam }, 0);
+                c.closed = kind % 2 == 1;
                 f.seams.push((key.into(), c));
             }
             "fitpt" if nums.len() == 4 => {
@@ -358,10 +361,10 @@ impl<'a> Way<'a> {
     /// Which seam of the old version this line still is. `now`: where the points of those seams
     /// are on the model as it is now (refined since, maybe).
     pub fn untouched(&self, c: &Curve, places: &[V3], now: &[Vec<V3>], slack: f64) -> Option<usize> {
-        if c.role != crate::drawn::CurveRole::Seam || (0..c.pts.len()).any(|k| c.handle(k) != CORNER) {
+        if c.color.is_some() || (0..c.pts.len()).any(|k| c.handle(k) != CORNER) {
             return None;
         }
-        self.old.seams.iter().zip(now).position(|((_, o), at)| o.closed == c.closed && at.len() == places.len() && at.iter().zip(places).all(|(p, q)| len(sub(*p, *q)) < slack))
+        self.old.seams.iter().zip(now).position(|((_, o), at)| (o.closed, o.role) == (c.closed, c.role) && at.len() == places.len() && at.iter().zip(places).all(|(p, q)| len(sub(*p, *q)) < slack))
     }
 }
 

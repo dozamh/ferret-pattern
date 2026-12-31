@@ -78,6 +78,15 @@ pub struct HandFrame {
     pub thumb: [V3; 2],
     /// index to little finger: crease at the palm, both joints and the tip
     pub fingers: [[V3; 4]; 4],
+    /// what they turn around when the hand opens, and the thumb
+    pub hinges: [V3; 5],
+    /// the middle of the thumb: in the palm, at its root, at its joint and its tip
+    pub thumb_line: [V3; 4],
+    /// thickness of a finger and of the hand at the knuckles (half, cm)
+    pub finger_r: f32,
+    pub thick: f32,
+    /// from the middle of the hand to the index finger's knuckle, over 0.72
+    pub half: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,6 +103,7 @@ pub const HEAD: u32 = 2;
 pub const BREAST: u32 = 4;
 pub const SEAT: u32 = 8;
 pub const LEG: u32 = 16;
+pub const FOOT: u32 = 32;
 pub const ARM: u32 = 64;
 pub const HAND: u32 = 128;
 pub const TRUNK: u32 = TORSO | BREAST | SEAT;
@@ -557,6 +567,30 @@ impl Body {
         self.face = Face::new(v3(0.0, y0, z_axis), hh, k * wide, male, m.eye_distance * 0.5, ear, front);
     }
 
+    /// Half the thickness of the hand at the knuckles, and how far they are apart: the outer ones
+    /// are 1.42 of the second.
+    pub fn knuckles(m: &Measurements) -> (f32, f32) {
+        let rf = 0.335 * m.wrist / TAU;
+        // thickness from the girth and the width
+        let kr = ((m.hand_girth - 2.0 * m.hand_width) / (PI - 2.0) * 0.5).clamp(rf * 1.10, rf * 1.42);
+        (kr, ((m.hand_width - 1.86 * kr) / 1.42).max(m.hand_length * 0.12))
+    }
+
+    /// The knuckles from index to little finger: sideways, how far from the wrist, and which way
+    /// the finger goes from there (as a slope).
+    pub const ROW: [(f32, f32, f32); 4] = [(0.72, 0.50, 0.10), (0.24, 0.52, 0.02), (-0.24, 0.505, -0.07), (-0.70, 0.465, -0.17)];
+    /// The root of the thumb and its tip: how far from the wrist, and sideways.
+    pub const THUMB: [(f32, f32); 2] = [(0.33, 1.22), (0.62, 1.50)];
+
+    /// Half the thickness of a finger, and how much further away from the wrist than usual the
+    /// knuckles are: longer fingers start nearer to it.
+    pub fn finger(m: &Measurements) -> (f32, f32) {
+        let rf = 0.335 * m.wrist / TAU;
+        let (_, pw) = Body::knuckles(m);
+        // room between the fingers
+        ((m.finger_girth / TAU / 1.05).min(pw * 0.215).max(rf * 0.6), 0.48 * (1.0 - m.middle_finger / m.hand_length / 0.4425))
+    }
+
     fn make_hand(&mut self, cz: f32, bend: f32) {
         let f = self.arm_frame;
         let hl = self.m.hand_length;
@@ -568,22 +602,19 @@ impl Body {
         let at = |a: f32, w: f32, n: f32| o + dir * a + wide * w + up * n;
         let mut hand = Hand::default();
         hand.c = at(hl * 0.55, 0.0, -0.5);
-        // knuckle row: (sideways, start, length), index to little finger
-        let rf = 0.335 * rw;
-        // thickness at the knuckles, from the girth and the width
-        let kr = ((self.m.hand_girth - 2.0 * self.m.hand_width) / (PI - 2.0) * 0.5).clamp(rf * 1.10, rf * 1.42);
-        // the outer knuckles are 1.42 of this apart
-        let pw = ((self.m.hand_width - 1.86 * kr) / 1.42).max(hl * 0.12);
-        // room between the fingers
-        let rf = rf.min(pw * 0.203);
-        // longer fingers start nearer to the wrist
-        let finger = self.m.middle_finger / hl / 0.4425;
+        let (kr, pw) = Body::knuckles(&self.m);
+        let (rf, further) = Body::finger(&self.m);
+        let splay = self.m.splay;
         let mut lines = [[V3::default(); 4]; 4];
+        let mut hinges = [V3::default(); 5];
         let lengths = [self.m.index_finger, self.m.middle_finger, self.m.ring_finger, self.m.little_finger];
-        for (k, (w, st, sp)) in [(0.72, 0.50, 0.10), (0.24, 0.52, 0.02), (-0.24, 0.505, -0.07), (-0.70, 0.465, -0.17f32)].into_iter().enumerate() {
+        // knuckle row: (sideways, start, slope), index to little finger
+        for (k, (w, st, sp)) in Body::ROW.into_iter().enumerate() {
             let r = if w < -0.5 { rf * 0.86 } else { rf };
-            let (st, len) = (st + 0.48 * (1.0 - finger), 1.085 * lengths[k] / hl);
+            let sp = sp + splay[k];
+            let (st, len) = (st + further, 1.085 * lengths[k] / hl);
             let mut p = at(hl * st, pw * w, 0.0);
+            hinges[k] = p;
             hand.palm.push(Cone { a: at(hl * 0.02, pw * w * 0.42, 0.0), b: p + dir * (rf * 0.75 - kr), ra: rw * 0.50, rb: kr * r / rf });
             let mut cone = [Cone { a: p, b: p, ra: r, rb: r }; 3];
             let mut bendf = 0.05f32;
@@ -603,28 +634,92 @@ impl Body {
             hand.fingers.push(cone);
         }
         let t0 = at(hl * 0.10, pw * 0.55, -0.4);
-        let t1 = at(hl * 0.33, pw * 1.22, -1.3);
-        let (t2, t3) = (at(hl * 0.50, pw * 1.45, -1.8) - t1, at(hl * 0.62, pw * 1.50, -2.1) - t1);
+        let [(a1, w1), (a3, w3)] = Body::THUMB;
+        let t1 = at(hl * a1, pw * w1, -1.3);
+        hinges[4] = t1;
+        let (t2, t3) = (at(hl * 0.50, pw * 1.45, -1.8) - t1, at(hl * a3, pw * w3, -2.1) - t1);
         let thumb = ((self.m.thumb - 0.88 * rf) / t3.len()).clamp(0.5, 1.7);
-        let (t2, t3) = (t1 + t2 * thumb, t1 + t3 * thumb);
+        let turned = |v: V3| v.turn(dir.cross(wide), splay[4]);
+        let (t2, t3) = (t1 + turned(t2 * thumb), t1 + turned(t3 * thumb));
         let (along, on) = ((t3 - t1).norm(), up * (rf * 1.2));
-        self.hand_frame = HandFrame { o, dir, wide, up, len: hl, knuckles: hl * (0.50 + 0.48 * (1.0 - finger)) - rf, thumb: [t1 + on, t3 + along * (rf * 0.88) + on], fingers: lines };
+        self.hand_frame = HandFrame { o, dir, wide, up, len: hl, knuckles: hl * (0.50 + further) - rf, thumb: [t1 + on, t3 + along * (rf * 0.88) + on], fingers: lines, hinges, thumb_line: [t0, t1, t2, t3 + along * (rf * 0.88)], finger_r: rf * 1.05, thick: kr, half: pw };
         hand.thumb = vec![Cone { a: t0, b: t1, ra: rf * 1.75, rb: rf * 1.2 }, Cone { a: t1, b: t2, ra: rf * 1.15, rb: rf * 1.05 }, Cone { a: t2, b: t3, ra: rf * 1.05, rb: rf * 0.88 }];
         let ends = hand.fingers.iter().flatten().chain(&hand.palm).chain(&hand.thumb);
         hand.reach = ends.map(|c| ((c.a - hand.c).len() + c.ra).max((c.b - hand.c).len() + c.rb)).fold(0.0, f32::max) + 0.6;
         self.hand = hand;
     }
 
+    /// The foot with the client's girths: made a few times, each time closer to them.
     fn make_foot(&mut self) {
+        // width and height of the ball, height of the instep, size of the heel
+        let mut k = [1.0f32; 4];
+        for _ in 0..7 {
+            self.shape_foot(k);
+            let got = self.foot_sizes();
+            let want = [self.m.foot_width, self.m.foot_girth, self.m.instep, self.m.heel_girth];
+            for i in 0..4 {
+                let pull = [1.0, 1.7, 1.3, 1.6][i];
+                k[i] = (k[i] * (want[i] / got[i].max(1.0)).powf(pull)).clamp(0.55, 1.9);
+            }
+        }
+        self.shape_foot(k);
+    }
+
+    /// Width and girth at the ball, girth of the instep and around the heel, as they came out.
+    pub fn foot_sizes(&self) -> [f32; 4] {
+        let l = self.foot.len;
+        let foot = |q: V3| self.d_foot(self.foot_point(q));
+        let ball = v3(0.0, 0.05 * l, 0.43 * l);
+        let side = |x: f32| exit_ray(&foot, ball, v3(x, 0.0, 0.0), 0.2, 12.0);
+        let [_, a, b, c] = self.foot_tapes().map(|t| loop_len(&t));
+        [side(1.0) + side(-1.0), a, b, c]
+    }
+
+    /// Tape lines on the foot: across the ball, around it, around the instep and the heel.
+    pub fn foot_tapes(&self) -> [Vec<V3>; 4] {
+        let l = self.foot.len;
+        let around = |c: V3, up: V3, clip: bool| -> Vec<V3> {
+            let f = |q: V3| {
+                let p = self.foot_point(q);
+                if clip { smin(self.d_foot(p), self.leg.eval(p.y, p.x, p.z), 1.6) } else { self.d_foot(p) }
+            };
+            let pts: Vec<V3> = (0..64)
+                .map(|i| {
+                    let (s, k) = (TAU * i as f32 / 64.0).sin_cos();
+                    let d = v3(s, 0.0, 0.0) + up * k;
+                    c + d * exit_ray(&f, c, d, 0.25, 20.0)
+                })
+                .collect();
+            // a tape does not follow hollows
+            let flat: Vec<(f32, f32)> = pts.iter().map(|p| (p.x - c.x, (*p - c).dot(up))).collect();
+            hull(&flat).into_iter().map(|(x, y)| self.foot_point(c + v3(x, 0.0, 0.0) + up * y)).collect()
+        };
+        let ball = around(v3(0.0, 0.05 * l, 0.43 * l), v3(0.0, 1.0, 0.0), false);
+        let over = {
+            let mut t: Vec<V3> = ball.iter().copied().filter(|p| p.y > 0.05 * l).collect();
+            t.sort_by(|a, b| a.x.total_cmp(&b.x));
+            t
+        };
+        let heel = around(v3(0.0, 0.125 * l, -0.045 * l), v3(0.0, 0.75, 0.66).norm(), true);
+        [over, ball, around(v3(0.0, 0.08 * l, 0.20 * l), v3(0.0, 1.0, 0.0), false), heel]
+    }
+
+    fn shape_foot(&mut self, k: [f32; 4]) {
         let l = self.m.foot_length;
         let (cx, cz) = self.leg.center(self.lm.ankle);
         let wd = (self.m.ankle / 22.0).clamp(0.85, 1.25);
-        let e = |x: f32, y: f32, z: f32, rx: f32, ry: f32, rz: f32| Blob::new(v3(x * l * wd, y * l, z * l), v3(rx * l * wd, ry * l, rz * l), 0.0);
+        // each ball has its own share of the scales for width and height
+        let e = |x: f32, y: f32, z: f32, rx: f32, ry: f32, rz: f32, w: f32, h: f32, d: f32| Blob::new(v3(x * l * w, y * l * h, z * l), v3(rx * l * w, ry * l * h, rz * l * d), 0.0);
         let mut f = Foot { o: v3(cx, 0.0, cz + 0.01 * l), turn: 9f32.to_radians().sin_cos(), len: l, ..Default::default() };
-        f.blobs.push((e(0.0, 0.110, -0.130, 0.118, 0.135, 0.125), 0.0));
-        f.blobs.push((e(0.006, 0.150, 0.080, 0.128, 0.130, 0.190), 0.10 * l));
-        f.blobs.push((e(0.012, 0.085, 0.240, 0.158, 0.105, 0.230), 0.10 * l));
-        f.blobs.push((e(0.004, 0.062, 0.430, 0.186, 0.072, 0.150), 0.09 * l));
+        let [w, ball, instep, heel] = k;
+        // a bigger heel grows forwards and up, so the foot stays as long as it is
+        let long = heel.min(1.35);
+        let deep = 0.125 * long;
+        f.blobs.push((e(0.0, 0.110, deep - 0.255, 0.118, 0.135, 0.125, wd * heel.sqrt(), lerp(1.0, heel, 0.8), long), 0.0));
+        f.blobs.push((e(0.006, 0.150, 0.080, 0.128, 0.130, 0.190, lerp(wd, w, 0.35), instep, 1.0), 0.10 * l));
+        f.blobs.push((e(0.012, 0.085, 0.240, 0.158, 0.105, 0.230, lerp(wd, w, 0.7), instep, 1.0), 0.10 * l));
+        f.blobs.push((e(0.004, 0.062, 0.430, 0.186, 0.072, 0.150, w, ball, 1.0), 0.09 * l));
+        let wd = w;
         for (x, z0, z1, r) in [(-0.112, 0.52, 0.690, 0.047), (-0.030, 0.53, 0.685, 0.034), (0.040, 0.51, 0.655, 0.032), (0.102, 0.48, 0.615, 0.030), (0.154, 0.44, 0.565, 0.028)] {
             let x = x * wd;
             f.toes.push(Cone { a: v3(x * 0.96 * l, r * 1.25 * l, z0 * l), b: v3(x * l, r * 0.95 * l, z1 * l), ra: r * l, rb: r * l * 0.95 });
@@ -671,11 +766,19 @@ impl Body {
 
     /// Coordinates of a point in the left foot's frame (x outwards, y up, z towards the toes).
     #[inline]
-    fn foot_local(&self, p: V3) -> V3 {
+    pub fn foot_local(&self, p: V3) -> V3 {
         let f = &self.foot;
         let q = p - f.o;
         let (s, c) = f.turn;
         v3(q.x * c - q.z * s, q.y, q.z * c + q.x * s)
+    }
+
+    /// The place of a point given in the left foot's frame.
+    #[inline]
+    pub fn foot_point(&self, q: V3) -> V3 {
+        let f = &self.foot;
+        let (s, c) = f.turn;
+        f.o + v3(q.x * c + q.z * s, q.y, q.z * c - q.x * s)
     }
 
     /// The left foot: origin under the ankle, direction of the toes.
@@ -688,7 +791,8 @@ impl Body {
         let f = &self.foot;
         let q = self.foot_local(p);
         let far = (q - v3(0.0, 0.1 * f.len, 0.25 * f.len)).len() - 0.6 * f.len;
-        if far > 4.0 {
+        // (feet paws melt the foot into the leg from this far)
+        if far > 9.0 {
             return far;
         }
         let mut d = f.blobs[0].0.eval(q);
@@ -723,7 +827,11 @@ impl Body {
     /// Distance to the chosen parts of the body (negative inside).
     #[inline]
     pub fn parts(&self, p: V3, mask: u32) -> f32 {
-        let p = v3(p.x.abs(), p.y, p.z);
+        self.left_parts(v3(p.x.abs(), p.y, p.z), mask)
+    }
+
+    /// The same without the right side: a left leg on its own, also where the other one stands.
+    pub fn left_parts(&self, p: V3, mask: u32) -> f32 {
         let mut d = f32::MAX;
         for (i, melt) in MELT.iter().enumerate() {
             if mask & (1 << i) != 0 {

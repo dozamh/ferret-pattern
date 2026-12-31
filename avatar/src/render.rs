@@ -13,9 +13,27 @@ pub struct Camera {
     pub dist: f32,
     pub target: V3,
     pub fov: f32,
+    /// What is this much nearer than the target (cm) is left out, to see a hand and not the hip
+    /// before it, and what is further behind pales. From further away than `close` this soon ends,
+    /// and all is there again.
+    pub clip: f32,
+    pub close: f32,
 }
 
+/// Nothing is left out.
+pub const FAR: f32 = 1e6;
+
 impl Camera {
+    fn room(&self) -> f32 {
+        self.clip * (self.dist / self.close).max(1.0).powi(4)
+    }
+    fn near(&self) -> f32 {
+        (self.dist - self.room()).max(1.0)
+    }
+    /// How pale something is at this distance from the eye.
+    fn pale(&self, z: f32) -> f32 {
+        0.85 * smoothstep(self.dist + self.room(), self.dist + 3.0 * self.room(), z)
+    }
     pub fn basis(&self) -> (V3, V3, V3, V3) {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
@@ -31,7 +49,7 @@ impl Camera {
         let (eye, right, up, fwd) = self.basis();
         let d = p - eye;
         let k = h * 0.5 / (self.fov * 0.5).tan() / d.dot(fwd);
-        (d.dot(fwd) > 1.0).then(|| (w * 0.5 + d.dot(right) * k, h * 0.5 - d.dot(up) * k))
+        (d.dot(fwd) > self.near()).then(|| (w * 0.5 + d.dot(right) * k, h * 0.5 - d.dot(up) * k))
     }
 }
 
@@ -101,6 +119,7 @@ pub fn render(width: usize, height: usize, ss: usize, cam: &Camera, scene: &Scen
     let w = (width * ss).max(1);
     let h = (height * ss).max(1);
     let (eye, right, up, fwd) = cam.basis();
+    let near = cam.near();
     let f = 1.0 / (cam.fov * 0.5).tan();
     let half_w = w as f32 * 0.5;
     let half_h = h as f32 * 0.5;
@@ -126,6 +145,12 @@ pub fn render(width: usize, height: usize, ss: usize, cam: &Camera, scene: &Scen
         std::array::from_fn(|i| (base[i] * (amb + 0.68 * diff + 0.17 * fil) * k + spec + rim * 0.5).clamp(0.0, 1.0))
     };
 
+    let behind: [f32; 3] = std::array::from_fn(|i| (scene.back[0][i] as f32 + scene.back[1][i] as f32) / 510.0);
+    let fade = |c: [f32; 3], z: f32| -> [f32; 3] {
+        let k = cam.pale(z);
+        std::array::from_fn(|i| lerp(c[i], behind[i], k))
+    };
+
     struct Ready<'a> {
         m: &'a Mesh,
         pr: Vec<Proj>,
@@ -138,7 +163,10 @@ pub fn render(width: usize, height: usize, ss: usize, cam: &Camera, scene: &Scen
         .iter()
         .map(|dm| {
             let m = dm.mesh;
-            let all = par_map(m.pos.len(), 4096, |i| ({ let q = project(m.pos[i]); Proj { z: q.z + dm.behind, ..q } }, shade(m.nrm[i], m.col[i], false, dm.shininess), if dm.cloth { shade(m.nrm[i], m.col[i], true, 0.0) } else { [0.0; 3] }));
+            let all = par_map(m.pos.len(), 4096, |i| {
+                let q = project(m.pos[i]);
+                (Proj { z: q.z + dm.behind, ..q }, fade(shade(m.nrm[i], m.col[i], false, dm.shininess), q.z), if dm.cloth { fade(shade(m.nrm[i], m.col[i], true, 0.0), q.z) } else { [0.0; 3] })
+            });
             let mut r = Ready { m, pr: Vec::with_capacity(all.len()), front: Vec::with_capacity(all.len()), back: Vec::with_capacity(all.len()), cover: dm.cover };
             for (p, a, b) in all {
                 r.pr.push(p);
@@ -148,7 +176,13 @@ pub fn render(width: usize, height: usize, ss: usize, cam: &Camera, scene: &Scen
             r
         })
         .collect();
-    let lines: Vec<(Proj, Proj, &Line3)> = scene.lines.iter().map(|l| (project(l.a), project(l.b), l)).filter(|q| q.0.z > 1.0 && q.1.z > 1.0).collect();
+    let lines: Vec<(Proj, Proj, &Line3, [[f32; 3]; 2])> = scene
+        .lines
+        .iter()
+        .map(|l| (project(l.a), project(l.b), l))
+        .filter(|q| q.0.z > near && q.1.z > near)
+        .map(|(p, q, l)| (p, q, l, [p.z, q.z].map(|z| fade(l.color.map(|c| c as f32 / 255.0), z))))
+        .collect();
     let strands: Vec<Option<([Proj; 3], [[f32; 3]; 2])>> = par_map(scene.strands.len(), 2048, |i| {
         let s = &scene.strands[i];
         // hairs on the far side never show
@@ -156,14 +190,14 @@ pub fn render(width: usize, height: usize, ss: usize, cam: &Camera, scene: &Scen
             return None;
         }
         let q = s.p.map(project);
-        if q.iter().any(|q| q.z < 1.0) {
+        if q.iter().any(|q| q.z < near) {
             return None;
         }
         let dir = (s.p[2] - s.p[0]).norm();
         // hair lit from the side across the strand
         let kd = (1.0 - dir.dot(key).powi(2)).max(0.0).sqrt() * (0.45 + 0.55 * (s.n.dot(key) * 0.7 + 0.3).max(0.0));
         let l = 0.36 + 0.72 * kd + 0.10 * s.n.dot(fill).max(0.0);
-        Some((q, [s.root.map(|c| (c * l * 0.62).min(1.0)), s.tip.map(|c| (c * l).min(1.0))]))
+        Some((q, [s.root.map(|c| (c * l * 0.62).min(1.0)), s.tip.map(|c| (c * l).min(1.0))].map(|c| fade(c, q[0].z))))
     });
 
     // draw in bands
@@ -187,7 +221,7 @@ pub fn render(width: usize, height: usize, ss: usize, cam: &Camera, scene: &Scen
                         let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
                         let p = [r.pr[i0], r.pr[i1], r.pr[i2]];
                         let (lo, hi) = (p[0].sy.min(p[1].sy).min(p[2].sy), p[0].sy.max(p[1].sy).max(p[2].sy));
-                        if hi < b.y0 as f32 || lo > b.y1 as f32 || p[0].z < 1.0 || p[1].z < 1.0 || p[2].z < 1.0 {
+                        if hi < b.y0 as f32 || lo > b.y1 as f32 || p[0].z < near || p[1].z < near || p[2].z < near {
                             continue;
                         }
                         let area = (p[1].sx - p[0].sx) * (p[2].sy - p[0].sy) - (p[2].sx - p[0].sx) * (p[1].sy - p[0].sy);
@@ -201,8 +235,8 @@ pub fn render(width: usize, height: usize, ss: usize, cam: &Camera, scene: &Scen
                     raster_hair(&mut b, &p[0], &p[1], c[0], mid);
                     raster_hair(&mut b, &p[1], &p[2], mid, c[1]);
                 }
-                for (p, q, l) in lines {
-                    raster_line(&mut b, p, q, l, ss as f32);
+                for (p, q, l, c) in lines {
+                    raster_line(&mut b, p, q, l, c, ss as f32);
                 }
             });
         }
@@ -295,7 +329,7 @@ fn raster_hair(b: &mut Band, p: &Proj, q: &Proj, c0: [f32; 3], c1: [f32; 3]) {
     }
 }
 
-fn raster_line(b: &mut Band, p: &Proj, q: &Proj, l: &Line3, ss: f32) {
+fn raster_line(b: &mut Band, p: &Proj, q: &Proj, l: &Line3, c: &[[f32; 3]; 2], ss: f32) {
     let half = (l.width * ss * 0.5).max(0.5);
     let r = half.ceil() as i32 - 1;
     if p.sy.max(q.sy) + half < b.y0 as f32 - 1.0 || p.sy.min(q.sy) - half > b.y1 as f32 + 1.0 {
@@ -310,6 +344,7 @@ fn raster_line(b: &mut Band, p: &Proj, q: &Proj, l: &Line3, ss: f32) {
         let t = s as f32 / steps as f32;
         let (x, y) = (p.sx + dx * t, p.sy + dy * t);
         let z = 1.0 / lerp(1.0 / p.z, 1.0 / q.z, t);
+        let color = std::array::from_fn(|k| (lerp(c[0][k], c[1][k], t) * 255.0).round() as u8);
         for oy in -r..=r {
             for ox in -r..=r {
                 let (px, py) = (x as i32 + ox, y as i32 + oy);
@@ -321,7 +356,7 @@ fn raster_line(b: &mut Band, p: &Proj, q: &Proj, l: &Line3, ss: f32) {
                 if dz > 0.0 && z > 1.0 / dz + l.bias {
                     continue;
                 }
-                b.col[i] = l.color;
+                b.col[i] = color;
             }
         }
     }

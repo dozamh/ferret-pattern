@@ -2,6 +2,7 @@
 
 mod app;
 mod body;
+mod cover;
 mod cut;
 mod drawing;
 mod export;
@@ -18,6 +19,7 @@ mod marks;
 mod measure;
 mod nest;
 mod panels;
+mod paws;
 mod pdf;
 mod pieces;
 mod project;
@@ -51,6 +53,7 @@ pub struct Args {
     pub separate: bool,
     pub yaw: Option<f32>,
     pub male: bool,
+    pub size: Option<String>,
     pub dist: Option<f32>,
     pub ty: Option<f32>,
     pub tail: Option<String>,
@@ -61,7 +64,10 @@ pub struct Args {
     pub digi: bool,
     pub no_calves: bool,
     pub filling: Option<String>,
+    pub hands: Option<String>,
+    pub feet: Option<String>,
     pub show: Option<String>,
+    pub open: Option<f32>,
     pub inch: bool,
 }
 
@@ -96,6 +102,7 @@ fn parse_args() -> Args {
             "--separate-panels" => a.separate = true,
             "--yaw" => a.yaw = it.next().and_then(|v| v.parse().ok()),
             "--male" => a.male = true,
+            "--size" => a.size = it.next(),
             "--dist" => a.dist = it.next().and_then(|v| v.parse().ok()),
             "--tail" => a.tail = it.next(),
             "--empty-tail" => a.empty_tail = true,
@@ -103,7 +110,10 @@ fn parse_args() -> Args {
             "--chest" => a.chest = it.next(),
             "--padding" => a.pads = it.next(),
             "--filling" => a.filling = it.next(),
+            "--hands" => a.hands = it.next(),
+            "--feet" => a.feet = it.next(),
             "--show" => a.show = it.next(),
+            "--open" => a.open = it.next().and_then(|v| v.parse().ok()),
             "--digitigrade" => a.digi = true,
             "--no-calves" => a.no_calves = true,
             "--inch" => a.inch = true,
@@ -122,7 +132,16 @@ fn parse_args() -> Args {
                      --padding <list>         pads to put on, like thighs,calves=3,hips (cm) or all\n\
                      --digitigrade            legs like an animal's, with a hock\n\
                      --no-calves              the suit's legs end below the knee\n\
+                     --hands <list>           hand paws: four, five or hooves, and any of sewn (into the suit),\n\
+                                              slits (finger escapes), wrist (opening), print or no-claws,\n\
+                                              hard (printed hooves), no-pads, no-lining, one-piece (no cuff),\n\
+                                              claw=4 (cm), pointed=80 (%), filling=1.5 (cm), longer=1 (cm),\n\
+                                              right=ffffff (the color of the other paw)\n\
+                     --feet <list>            feet paws: low, digitigrade, hooves or sock, and any of sewn,\n\
+                                              foam (sole), claws, print, hard, three (toes), no-pads, no-lining,\n\
+                                              calf (filled in the paws, not in the suit), claw=, pointed=, right=\n\
                      --male                   start from the male body\n\
+                     --size <XS to XXL>       with the measurements of that size\n\
                      --inch                   show lengths in inches\n\
                      --return-to <file.obj>   show 'Send to the pattern app': writes the mesh there and closes\n\
                      --ferret <folder> --parent <number>\n\
@@ -133,7 +152,9 @@ fn parse_args() -> Args {
                      --separate-panels        export the pieces apart from each other\n\
                      --screenshot <file.png>  save a picture of the window and exit; for the picture also\n\
                      --window <1500x940>, --yaw (radians), --dist, --ty (cm) for the camera and\n\
-                     --show <list>            any of outfit, colors, pads, tail, filling, check, export (tab), liner,\n\
+                     --open <0 to 1>          how far the hands are open in paws: 0 = fingers together,
+                                              0.5 = comfortable, 1 = as they are made\n\
+                     --show <list>            any of outfit, colors, pads, paws, tail, filling, check, export (tab), liner,\n\
                                               shells (preview), pieces, asking (windows), menu-file, menu-edit, menu-view,\n\
                                               menu-visibility, padding, fur, tapes, panels, through, nogarment,\n\
                                               noavatar, noseams"

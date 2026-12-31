@@ -139,6 +139,7 @@ impl App {
         self.surf = Arc::new(Surf::new(base.clone()));
         self.path_cache.borrow_mut().clear();
         self.center_cache.replace(None);
+        self.layer_cache.replace(None);
         self.cs.base = Some(base);
     }
 
@@ -573,10 +574,21 @@ impl App {
             }
         }
         hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-        hits.into_iter().find(|h| {
+        // the seams of a paw are over those of its lining, which are only picked beside them
+        let layers = self.layers();
+        let mut under = None;
+        for h in hits {
             let cp = self.path(&self.cs.curves[h.1]).unwrap();
-            self.visible(&basis, self.surf.pt(&self.surf.leg_point(&cp.path, h.2, h.3)))
-        })
+            let at = self.surf.leg_point(&cp.path, h.2, h.3);
+            if !self.visible(&basis, self.surf.pt(&at)) {
+                continue;
+            }
+            if self.surf.mesh.tri_poly.get(at.tri).and_then(|&p| layers.get(p)).is_none_or(|&n| n == 0) {
+                return Some(h);
+            }
+            under = under.or(Some(h));
+        }
+        under
     }
 
     /// Whether a line is on show: the Seams button hides everything but markings.

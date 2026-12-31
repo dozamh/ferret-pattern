@@ -58,10 +58,27 @@ pub struct Measurements {
     pub little_finger: f32,
     #[serde(default)]
     pub thumb: f32,
+    #[serde(default)]
+    pub finger_girth: f32,
+    #[serde(default)]
+    pub hand_tucked: f32,
+    // Feet in detail, for boots and paws
+    #[serde(default)]
+    pub foot_width: f32,
+    #[serde(default)]
+    pub foot_girth: f32,
+    #[serde(default)]
+    pub instep: f32,
+    #[serde(default)]
+    pub heel_girth: f32,
     /// Pose: arm angle away from the body, in degrees.
     pub arm_angle: f32,
     /// Pose: how far each leg stands out, in degrees.
     pub leg_angle: f32,
+    /// Pose inside hand paws: how far index to little finger are held apart (extra slope
+    /// sideways) and the thumb (extra angle). Set while building, never saved.
+    #[serde(skip)]
+    pub splay: [f32; 5],
 }
 
 impl Default for Measurements {
@@ -88,7 +105,6 @@ pub const FIELDS: &[Field] = &[
     Field { key: "inseam", label: "Inseam", help: "Crotch to floor", min: 50.0, max: 105.0, group: "Lengths" },
     Field { key: "arm_length", label: "Arm length", help: "Shoulder tip to wrist bone", min: 40.0, max: 80.0, group: "Lengths" },
     Field { key: "shoulder_width", label: "Shoulder width", help: "Across the back, shoulder tip to shoulder tip", min: 28.0, max: 60.0, group: "Upper body" },
-    Field { key: "foot_length", label: "Foot length", help: "Heel to the longest toe", min: 18.0, max: 34.0, group: "Lengths" },
     Field { key: "neck", label: "Neck", help: "Girth at the base of the neck", min: 26.0, max: 52.0, group: "Upper body" },
     Field { key: "bust", label: "Bust / chest", help: "Girth at the fullest part of bust or chest", min: 60.0, max: 160.0, group: "Upper body" },
     Field { key: "underbust", label: "Underbust", help: "Girth just under the bust", min: 55.0, max: 150.0, group: "Upper body" },
@@ -113,6 +129,13 @@ pub const FIELDS: &[Field] = &[
     Field { key: "middle_finger", label: "Middle finger", help: "From the crease at the palm to the tip", min: 5.0, max: 14.0, group: "Hands" },
     Field { key: "ring_finger", label: "Ring finger", help: "From the crease at the palm to the tip", min: 4.5, max: 13.0, group: "Hands" },
     Field { key: "little_finger", label: "Little finger", help: "From the crease at the palm to the tip", min: 3.5, max: 11.0, group: "Hands" },
+    Field { key: "finger_girth", label: "Finger girth", help: "Around the middle finger at its thickest joint", min: 4.0, max: 9.0, group: "Hands" },
+    Field { key: "hand_tucked", label: "Hand, thumb tucked in", help: "Around the knuckles with the thumb laid across the palm: this has to pass through a cuff", min: 16.0, max: 34.0, group: "Hands" },
+    Field { key: "foot_length", label: "Foot length", help: "Heel to the longest toe", min: 18.0, max: 34.0, group: "Feet" },
+    Field { key: "foot_width", label: "Foot width", help: "Straight across the ball of the foot", min: 6.5, max: 14.0, group: "Feet" },
+    Field { key: "foot_girth", label: "Foot girth", help: "Around the ball of the foot", min: 16.0, max: 34.0, group: "Feet" },
+    Field { key: "instep", label: "Instep", help: "Around the middle of the foot, over the arch", min: 16.0, max: 36.0, group: "Feet" },
+    Field { key: "heel_girth", label: "Heel and instep", help: "Around the heel and over the bend of the ankle: this has to pass through a boot", min: 22.0, max: 46.0, group: "Feet" },
 ];
 
 pub const SIZES: &[&str] = &["XS", "S", "M", "L", "XL", "XXL"];
@@ -152,8 +175,15 @@ impl Measurements {
             ring_finger: 7.1,
             little_finger: 5.7,
             thumb: 5.8,
+            finger_girth: 5.6,
+            hand_tucked: 20.6,
+            foot_width: 9.0,
+            foot_girth: 22.6,
+            instep: 22.8,
+            heel_girth: 30.5,
             arm_angle: 40.0,
             leg_angle: 4.0,
+            splay: [0.0; 5],
         }
     }
 
@@ -191,8 +221,15 @@ impl Measurements {
             ring_finger: 7.7,
             little_finger: 6.1,
             thumb: 6.6,
+            finger_girth: 6.4,
+            hand_tucked: 23.8,
+            foot_width: 10.0,
+            foot_girth: 25.0,
+            instep: 25.2,
+            heel_girth: 33.5,
             arm_angle: 40.0,
             leg_angle: 4.0,
+            splay: [0.0; 5],
         }
     }
 
@@ -221,6 +258,12 @@ impl Measurements {
         m.head_depth += d * 0.017;
         m.hand_width += d * 0.02;
         m.hand_girth += d * 0.06;
+        m.hand_tucked += d * 0.07;
+        m.finger_girth += d * 0.015;
+        m.foot_width += d * 0.02;
+        m.foot_girth += d * 0.06;
+        m.instep += d * 0.06;
+        m.heel_girth += d * 0.08;
         m.client = format!("Standard {} {}", if base == BodyBase::Female { "female" } else { "male" }, SIZES[size]);
         m
     }
@@ -257,6 +300,12 @@ impl Measurements {
             "ring_finger" => self.ring_finger,
             "little_finger" => self.little_finger,
             "thumb" => self.thumb,
+            "finger_girth" => self.finger_girth,
+            "hand_tucked" => self.hand_tucked,
+            "foot_width" => self.foot_width,
+            "foot_girth" => self.foot_girth,
+            "instep" => self.instep,
+            "heel_girth" => self.heel_girth,
             _ => 0.0,
         }
     }
@@ -293,6 +342,12 @@ impl Measurements {
             "ring_finger" => &mut self.ring_finger,
             "little_finger" => &mut self.little_finger,
             "thumb" => &mut self.thumb,
+            "finger_girth" => &mut self.finger_girth,
+            "hand_tucked" => &mut self.hand_tucked,
+            "foot_width" => &mut self.foot_width,
+            "foot_girth" => &mut self.foot_girth,
+            "instep" => &mut self.instep,
+            "heel_girth" => &mut self.heel_girth,
             _ => &mut self.arm_angle,
         }
     }
@@ -325,12 +380,14 @@ impl Measurements {
 
     /// Keep every value inside sane limits so the avatar can always be built.
     pub fn sanitize(&mut self) {
-        // files from before the head and hands were measured
+        // files from before the head, hands and feet were measured
         let usual = if self.base == BodyBase::Male { Self::male() } else { Self::female() };
-        for key in ["head_height", "head_width", "head_depth", "eye_distance", "hand_length", "hand_width", "hand_girth", "middle_finger", "thumb", "index_finger", "ring_finger", "little_finger"] {
+        for key in ["head_height", "head_width", "head_depth", "eye_distance", "hand_length", "hand_width", "hand_girth", "middle_finger", "thumb", "index_finger", "ring_finger", "little_finger", "finger_girth", "hand_tucked", "foot_width", "foot_girth", "instep", "heel_girth"] {
             let by = match key {
                 "head_width" | "head_depth" => self.head / usual.head,
                 "hand_width" | "hand_girth" => self.wrist / usual.wrist,
+                "finger_girth" | "hand_tucked" => self.hand_girth / usual.hand_girth,
+                "foot_width" | "foot_girth" | "instep" | "heel_girth" => (self.foot_length / usual.foot_length + self.ankle / usual.ankle) * 0.5,
                 "hand_length" | "middle_finger" | "thumb" => self.height / usual.height,
                 "index_finger" | "ring_finger" | "little_finger" => self.middle_finger / usual.middle_finger,
                 _ => 1.0,
@@ -353,5 +410,7 @@ impl Measurements {
         self.underbust = self.underbust.min(self.bust);
         self.head_height = self.head_height.clamp(self.height * 0.095, self.height * 0.145);
         self.middle_finger = self.middle_finger.clamp(self.hand_length * 0.33, self.hand_length * 0.58);
+        // a foot is no wider than half its girth, and no rounder than a ball
+        self.foot_width = self.foot_width.clamp((self.foot_girth * 0.32).max(6.5), (self.foot_girth * 0.45).min(14.0));
     }
 }

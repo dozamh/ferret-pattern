@@ -188,8 +188,10 @@ struct Shirt {
     color: [u8; 3],
     tail: bool,
     parts: [bool; 2],
+    /// a line around the place of a badge on the front, that cuts nothing
+    badge: bool,
 }
-const SHIRT: Shirt = Shirt { who: "Kit", n: 12, r: 20.0, color: [200, 60, 40], tail: true, parts: [true, true] };
+const SHIRT: Shirt = Shirt { who: "Kit", n: 12, r: 20.0, color: [200, 60, 40], tail: true, parts: [true, true], badge: false };
 
 fn shirt(s: &Shirt) -> String {
     let (n, m) = (s.n, s.n + 3);
@@ -217,6 +219,10 @@ fn shirt(s: &Shirt) -> String {
         if key == "top/Front" {
             lines.push(("top/Side R", (0..=m).map(|j| at[&(0, j)]).collect()));
             lines.push(("top/Side L", (0..=m).map(|j| at[&(n, j)]).collect()));
+            if s.badge {
+                let ring = (4..8).map(|i| (i, 4)).chain((4..8).map(|j| (8, j))).chain((5..9).rev().map(|i| (i, 8))).chain((5..9).rev().map(|j| (4, j)));
+                lines.push(("top/Badge goes here", ring.map(|k| at[&k]).collect()));
+            }
         }
     };
     let (r, h) = (s.r, s.r * 3.0);
@@ -235,8 +241,10 @@ fn shirt(s: &Shirt) -> String {
     a.reset_model(Arc::new(Mesh::build(s.who, pos, polys)));
     let surf = a.surf.clone();
     let tri_of = |v: usize| surf.mesh.tris.iter().position(|t| t.contains(&v)).unwrap();
-    for (_, l) in &lines {
-        let mut c = Curve::new(CurveRole::Seam, 0);
+    for (key, l) in &lines {
+        let mark = key.ends_with("here");
+        let mut c = Curve::new(if mark { CurveRole::Marking } else { CurveRole::Seam }, 0);
+        c.closed = mark;
         for &v in l {
             let t = tri_of(v);
             c.pts.push(SurfPt { tri: t, bary: surf.mesh.tris[t].map(|w| (w == v) as u8 as f64) });
@@ -355,6 +363,131 @@ fn an_update_keeps_the_work() {
         a.do_undo();
         assert_eq!(a.project_text(), before, "{what}");
     }
+}
+
+/// Where a pad goes is a line on the piece that cuts nothing. It moves along, unless it was
+/// changed or taken out here.
+#[test]
+fn a_place_for_a_pad_comes_along() {
+    let badge = Shirt { badge: true, ..SHIRT };
+    let bigger = Shirt { r: 22.0, n: 17, ..badge };
+    let marks = |a: &App| a.cs.curves.iter().filter(|c| c.role == CurveRole::Marking).cloned().collect::<Vec<_>>();
+    let mut a = app();
+    come(&mut a, &badge);
+    assert_eq!((a.islands.len(), a.cs.curves.len(), marks(&a).len()), (4, 3, 1), "{}", a.message);
+    assert!(marks(&a)[0].closed && a.cs.mark.iter().filter(|m| **m).count() >= 16);
+    let f = std::env::temp_dir().join(format!("fit-badge-{}.fpat", std::process::id()));
+    std::fs::write(&f, a.project_text()).unwrap();
+    let mut b = app();
+    b.open_now(&f);
+    std::fs::remove_file(&f).unwrap();
+    assert_eq!(b.project_text(), a.project_text());
+    // as it came, the new one takes its place
+    for a in [&mut a, &mut b] {
+        come(a, &bigger);
+        let mut fresh = app();
+        come(&mut fresh, &bigger);
+        assert_eq!((a.islands.len(), a.cs.curves.len()), (4, 3), "{}", a.message);
+        assert_eq!(marks(a)[0].pts, marks(&fresh)[0].pts, "{}", a.message);
+        a.do_undo();
+    }
+    // with a color of one's own it is kept, and does not come twice
+    let k = a.cs.curves.iter().position(|c| c.role == CurveRole::Marking).unwrap();
+    a.cs.curves[k].color = Some([10, 200, 90]);
+    a.recut(None);
+    come(&mut a, &bigger);
+    assert!(marks(&a).len() == 1 && marks(&a)[0].color == Some([10, 200, 90]) && a.islands.len() == 4, "{}", a.message);
+    // taken out here, it stays away
+    let k = b.cs.curves.iter().position(|c| c.role == CurveRole::Marking).unwrap();
+    b.cs.curves.remove(k);
+    b.recut(None);
+    come(&mut b, &bigger);
+    assert!(marks(&b).is_empty() && b.islands.len() == 4, "{}", b.message);
+    // and one that is new in Ferret Fit comes in
+    let mut c = app();
+    come(&mut c, &SHIRT);
+    come(&mut c, &badge);
+    assert_eq!((c.islands.len(), marks(&c).len()), (4, 1), "{}", c.message);
+}
+
+#[test]
+fn real_paws_come_in_and_are_updated() {
+    if real("paws").is_none() {
+        return;
+    }
+    let read = |n: &str| Arrived::read(&real(n).unwrap()).unwrap();
+    for n in ["paws", "paws_sewn", "paws_hooves", "paws_five", "paws_calf"] {
+        let mut a = app();
+        let t = std::time::Instant::now();
+        a.receive(read(n));
+        eprintln!("{n} in {:?}", t.elapsed());
+        state(&a, n);
+        let marks = a.cs.curves.iter().filter(|c| c.role == CurveRole::Marking).count();
+        eprintln!("  {marks} marked lines");
+        // only the seam of a claw and a dart end in the middle of their piece
+        for l in &a.loose {
+            let first = a.surf.pt(&a.cs.curves[l.0].pts[0]);
+            let name = a.fit.as_ref().unwrap().seams.iter().find(|s| s.1.pts.first().is_some_and(|p| a.surf.pt(p) == first)).map(|s| s.0.as_str()).unwrap_or("");
+            assert!(name.contains(" claw seam") || name.contains("Dart"), "{n}: {name}");
+        }
+        assert!(a.overlaps.is_empty() && a.outside.is_empty() && a.crossed_pieces().is_empty(), "{n}: {:?} {:?}", a.layout_warning(), a.cross_warning());
+        assert!(a.fit.as_ref().unwrap().pieces.iter().filter(|p| !p.key.starts_with("filling/")).all(|p| p.lies.is_some()), "{n}");
+        let lie = layout(&a);
+        a.receive(read(n));
+        assert!(same_layout(&lie, &layout(&a)), "{n}");
+        let text = a.project_text();
+        let f = std::env::temp_dir().join(format!("fit-{n}-{}.fpat", std::process::id()));
+        std::fs::write(&f, &text).unwrap();
+        let mut b = app();
+        b.open_now(&f);
+        std::fs::remove_file(&f).unwrap();
+        assert!(b.project_text() == text, "{n}");
+    }
+    // paws that become part of the suit keep what was done to them here
+    let mut a = app();
+    a.receive(read("paws"));
+    let k = index(&a, "Palm pad L");
+    a.fabrics.push(Fabric::new("Gold", [200, 170, 40], 1.0));
+    let gold = a.fabrics.len() - 1;
+    a.sym_on = false;
+    a.set_pieces_fabric(&[k], gold);
+    draw_on(&mut a, "Paw back L", 2.0);
+    let n = a.cs.curves.iter().filter(|c| c.role == CurveRole::Marking).count();
+    a.receive(read("paws_sewn"));
+    state(&a, "paws, then sewn in");
+    assert_eq!(a.fabrics[by(&a, "Palm pad L").fabric].name, "Gold");
+    assert_eq!(a.cs.curves.iter().filter(|c| c.role == CurveRole::Marking).count(), n);
+    // so does a boot that gets the filling of the calf
+    let mut c = app();
+    c.receive(read("paws"));
+    let k = index(&c, "Boot outer L");
+    c.fabrics.push(Fabric::new("Gold", [200, 170, 40], 1.0));
+    let gold = c.fabrics.len() - 1;
+    c.sym_on = false;
+    c.set_pieces_fabric(&[k], gold);
+    c.receive(read("paws_calf"));
+    state(&c, "paws, then with calves");
+    assert_eq!(c.fabrics[by(&c, "Boot outer L").fabric].name, "Gold");
+    let mut fresh = app();
+    fresh.receive(read("paws_calf"));
+    assert_eq!(c.islands.len(), fresh.islands.len(), "{}", c.message);
+    let mut fresh = app();
+    fresh.receive(read("paws_sewn"));
+    assert_eq!(a.islands.len(), fresh.islands.len() + 1, "{}", a.message);
+}
+
+#[test]
+fn cloth_under_other_cloth_is_known() {
+    // three sheets, 2 mm apart, and one that looks the other way
+    let mut pos = Vec::new();
+    let mut polys = Vec::new();
+    for (z, up) in [(0.0, true), (0.2, true), (0.4, true), (0.9, false), (1.2, true)] {
+        let n = pos.len();
+        pos.extend([[0.0, 0.0, z], [10.0, 0.0, z], [10.0, 10.0, z], [0.0, 10.0, z]]);
+        polys.push(if up { vec![n, n + 1, n + 2, n + 3] } else { vec![n + 3, n + 2, n + 1, n] });
+    }
+    let s = crate::surface::Surf::new(Arc::new(Mesh::build("sheets", pos, polys)));
+    assert_eq!(super::editors::layers_over(&s), [2, 1, 0, 0, 0]);
 }
 
 #[test]

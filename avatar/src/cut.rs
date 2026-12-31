@@ -89,7 +89,7 @@ pub fn best(p: &Panel, ways: impl IntoIterator<Item = Vec<u8>>) -> Cut {
 /// The pieces of a sheet with their darts, the seams between them, and its open `edges`.
 pub fn assemble(p: Panel, cut: &Cut, names: &[String], seam: &str, edges: Vec<OpenEdge>) -> Garment {
     let to: Vec<HashMap<usize, usize>> = (0..names.len()).map(|l| points(&p, &cut.labels, l as u8).into_iter().enumerate().map(|(k, i)| (i, k)).collect()).collect();
-    let mut g = Garment { name: seam.into(), panels: vec![p], seams: vec![], edges, fabrics: vec![] };
+    let mut g = Garment { name: seam.into(), panels: vec![p], seams: vec![], edges, fabrics: vec![], marks: vec![] };
     let parts: Vec<_> = names.iter().enumerate().skip(1).map(|(l, n)| (l as u8, n.clone(), 0, seam.to_string())).collect();
     g.split_panel(0, &cut.labels, &parts);
     g.panels[0].name = names[0].clone();

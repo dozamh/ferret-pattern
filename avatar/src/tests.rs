@@ -12,6 +12,7 @@ use crate::foam::{Solid, build_padding, crossings, litres, touching};
 use crate::garment::*;
 use crate::geom::*;
 use crate::measure::*;
+use crate::paws::FootStyle;
 use crate::pieces::Shown;
 use crate::project::{Cuts, Opened, ROLL, SELVAGE, Setup, Sheet, State, Yardage, build};
 use crate::sheets::{Paper, pdf};
@@ -20,6 +21,9 @@ use crate::tail::*;
 use eframe::egui;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
+
+#[path = "paw_tests.rs"]
+mod paws;
 
 /// Small repeatable random numbers.
 struct Dice(u32);
@@ -118,7 +122,7 @@ const PADDING: [&[(&str, f32)]; 6] = [
 
 /// Switch on only these pads.
 fn pad(s: &mut SuitParams, pads: &[(&str, f32)]) {
-    s.on = PadsOn::default();
+    (s.on, s.padded) = (PadsOn::default(), true);
     for (key, thick) in pads {
         let f = Pads::FIELDS.iter().find(|f| f.key == *key).unwrap();
         *(f.get)(&mut s.pads) = *thick;
@@ -396,7 +400,8 @@ fn every_pad_has_its_own_switch_and_starts_off() {
     let hip = |st: &State| build(st, true, None).fit.iter().find(|r| r.name == "Hip").unwrap().garment.unwrap();
     let new = build(&st, false, None);
     assert!(new.litres == 0.0 && new.padding.solids.iter().all(|c| c.tail) && new.padding.foam.garments.is_empty() && !st.suit.digi, "{}", new.litres);
-    assert!(new.fit.iter().all(|r| r.padded.is_none()));
+    assert!(new.fit.iter().all(|r| r.padded.is_none()) && !st.suit.padded);
+    st.suit.padded = true;
     // one at a time
     let part = |key: &str| match key { "forearms" => "Forearm", "arms" => "Upper arm", "back" => "Upper back", "hips" => "Hip", "thighs" => "Thigh", "calves" => "Calf", "shoulders" => "Shoulder", "seat" => "Seat", "belly" => "Belly", _ => "Chest" };
     for f in &Pads::FIELDS {
@@ -536,8 +541,8 @@ fn filling_parts_are_closed_and_apart() {
                         st.suit.filling.slit = (n + size) % 3 == 0;
                         let b = Body::new(&st.m);
                         let form = Form::new(&b, &st.suit);
-                        let all = build_padding(&form, &st.suit, None, true).solids.len();
-                        let parts = build_padding(&form, &st.suit, None, false).solids;
+                        let all = build_padding(&form, &st.suit, None, None, true).solids.len();
+                        let parts = build_padding(&form, &st.suit, None, None, false).solids;
                         let who = format!("{i} {base:?} {size} {:?}", st.suit.chest);
                         assert_eq!(parts.len(), all, "{who}: the draft has other parts");
                         for c in &parts {
@@ -610,7 +615,7 @@ fn foam_pieces_unfold_and_fit_together() {
                         st.suit.filling.layers = n == 1;
                         st.suit.filling.make = Make::Foam;
                         let b = Body::new(&st.m);
-                        let pad = build_padding(&Form::new(&b, &st.suit), &st.suit, None, false);
+                        let pad = build_padding(&Form::new(&b, &st.suit), &st.suit, None, None, false);
                         let who = format!("{i} {base:?} {size}");
                         let g = &pad.foam.garments[0];
                         assert!(finite(g), "{who}");
@@ -665,7 +670,7 @@ fn marks_pair_up(who: &str, p: &Cuts) {
             let within = |by: f64| crate::marks::within(r, [m.at[0] + m.inward[0] * by, m.at[1] + m.inward[1] * by]);
             assert!(within(0.01) && !within(-0.01), "{who}: a mark points out of the piece at {:?}", m.at);
             // the layers inside are too narrow for all texts
-            if !g.panels[m.panel].name.contains("layer") {
+            if !g.panels[m.panel].name.contains("layer") && !crate::paws::is_foam_toe(&g.panels[m.panel].name) {
                 outside += usize::from(!crate::marks::within(r, m.text));
             }
         }
@@ -707,7 +712,7 @@ fn the_thigh_goes_under_the_knee_and_the_filling_under_the_suit() {
                     for make in [Make::Print, Make::Foam] {
                         st.suit.filling.make = make;
                         let form = Form::new(&b, &st.suit);
-                        let parts = build_padding(&form, &st.suit, None, false).solids;
+                        let parts = build_padding(&form, &st.suit, None, None, false).solids;
                         for c in &parts {
                             let out = c.mesh.pos.iter().map(|p| form.dist(*p, TRUNK | LEG | ARM)).fold(f32::MIN, f32::max);
                             // the hand begins at the end of a forearm, and is a little fuller
@@ -875,6 +880,33 @@ fn head_and_hands_have_the_clients_measurements() {
 }
 
 #[test]
+fn feet_and_fingers_have_the_clients_measurements() {
+    for base in [BodyBase::Female, BodyBase::Male] {
+        for size in [0, 2, 5] {
+            for (wide, high) in [(1.0, 1.0), (1.12, 1.05), (0.92, 0.94), (1.0, 1.1)] {
+                let mut m = Measurements::sized(base, size);
+                m.foot_width *= wide;
+                for k in ["foot_girth", "instep", "heel_girth"] {
+                    *m.get_mut(k) *= high;
+                }
+                m.sanitize();
+                let b = Body::new(&m);
+                let [w, ball, instep, heel] = b.foot_sizes();
+                for (name, want, got, tol) in [("width", m.foot_width, w, 0.03), ("girth", m.foot_girth, ball, 0.03), ("instep", m.instep, instep, 0.03), ("heel", m.heel_girth, heel, 0.09)] {
+                    assert!((got / want - 1.0).abs() < tol, "{} wide {wide} high {high}, foot {name}: {got:.1} instead of {want:.1}", m.client);
+                }
+                let r = b.hand_frame.finger_r * TAU;
+                assert!((r / m.finger_girth - 1.0).abs() < 0.1, "{}: finger girth {r:.1} instead of {:.1}", m.client, m.finger_girth);
+                // it still stands on the floor and is one closed shape
+                let q = b.build_mesh(0.7);
+                assert_eq!(q.open_edges(), 0);
+                assert!(q.pos.iter().map(|p| p.y).fold(f32::MAX, f32::min).abs() < 0.8);
+            }
+        }
+    }
+}
+
+#[test]
 fn all_fingers_change_together_and_the_palm_stays() {
     for base in [BodyBase::Female, BodyBase::Male] {
         for size in [0, 2, 5] {
@@ -924,7 +956,7 @@ fn padding_makes_the_suit_bigger_where_it_is_added() {
     let girth = |f: &dyn Fn(&mut Pads), row: &str| {
         let mut st = suited(m.clone(), TopStyle::Fursuit);
         st.suit.on = PadsOn { shoulders: true, chest: true, back: true, arms: true, forearms: true, belly: true, hips: true, seat: true, thighs: true, calves: true };
-        st.suit.pads = Pads::NONE;
+        (st.suit.pads, st.suit.padded) = (Pads::NONE, true);
         f(&mut st.suit.pads);
         build(&st, true, None).fit.iter().find(|r| r.name == row).unwrap().garment.unwrap_or_else(|| panic!("{row} has no girth"))
     };
@@ -1367,7 +1399,8 @@ fn opens_flat(t: &str, b: Sheet) {
     let faces: Vec<Vec<usize>> = t.lines().filter(|l| l.starts_with("f ")).map(nums).collect();
     let cuts: std::collections::HashSet<(usize, usize)> = t.lines().filter(|l| l.starts_with("s ")).map(|l| (nums(l)[0], nums(l)[1])).collect();
     let pieces = cut_pieces(&faces, &cuts);
-    assert_eq!(pieces.len(), b.garments[0].panels.len());
+    let panels: usize = b.garments.iter().map(|g| g.panels.len()).sum();
+    assert_eq!(pieces.len(), panels);
     assert!(pieces.iter().all(|&e| e == 1), "{pieces:?}");
     // the seams as drawn lines: they run along the cut edges, point by point, and nothing is left
     // that would make Ferret Pattern cut again
@@ -1381,17 +1414,27 @@ fn opens_flat(t: &str, b: Sheet) {
     let on: Vec<usize> = t.lines().filter(|l| l.starts_with("cpbase ")).flat_map(nums).collect();
     assert!(on.iter().copied().eq(0..faces.len()));
     let cut_by: Vec<Vec<usize>> = t.lines().filter(|l| l.starts_with("cedges ")).map(nums).collect();
-    let curves: Vec<Vec<usize>> = t
-        .split("curve seam line 0 ")
-        .skip(1)
-        .map(|c| c.lines().skip(1).map_while(|l| l.strip_prefix("cpt ")).map(|l| nums(&format!("- {l}"))).map(|p| tris[p[0]][p[1..].iter().position(|&x| x == 1).unwrap()]).collect())
-        .collect();
-    assert!(curves.len() == b.garments[0].seams.len() && curves.len() == cut_by.len());
-    for (k, (c, e)) in curves.iter().zip(&cut_by).enumerate() {
+    let mut curves: Vec<(bool, Vec<usize>)> = Vec::new();
+    for c in t.split("\ncurve ").skip(1) {
+        let head: Vec<&str> = c.lines().next().unwrap().split(' ').collect();
+        let mut on: Vec<usize> = c.lines().skip(1).map_while(|l| l.strip_prefix("cpt ")).map(|l| nums(&format!("- {l}"))).map(|p| tris[p[0]][p[1..].iter().position(|&x| x == 1).unwrap()]).collect();
+        if head[2] == "1" {
+            on.insert(0, on[on.len() - 1]);
+        }
+        curves.push((head[0] == "seam", on));
+    }
+    let count = |f: fn(&Garment) -> usize| b.garments.iter().map(f).sum::<usize>();
+    assert_eq!((curves.iter().filter(|c| c.0).count(), curves.len()), (count(|g| g.seams.len()), count(|g| g.seams.len() + g.marks.len())));
+    assert_eq!(curves.len(), cut_by.len());
+    // lines that only show where something goes cut nothing
+    let marked: std::collections::HashSet<usize> = t.lines().filter(|l| l.starts_with("cmark ")).flat_map(nums).collect();
+    assert!(marked.iter().all(|&e| !cuts.contains(&edges[e])));
+    for (k, ((_, c), e)) in curves.iter().zip(&cut_by).enumerate() {
         assert_eq!(e[0], k);
         assert!(c.windows(2).map(|w| (w[0].min(w[1]), w[0].max(w[1]))).eq(e[1..].iter().map(|&i| edges[i])), "line {k}");
     }
-    assert_eq!(cut_by.iter().flat_map(|e| &e[1..]).map(|&i| edges[i]).collect::<std::collections::HashSet<_>>(), cuts);
+    assert_eq!(cut_by.iter().zip(&curves).filter(|c| c.1.0).flat_map(|e| &e.0[1..]).map(|&i| edges[i]).collect::<std::collections::HashSet<_>>(), cuts);
+    assert_eq!(cut_by.iter().zip(&curves).filter(|c| !c.1.0).flat_map(|e| &e.0[1..]).copied().collect::<std::collections::HashSet<_>>(), marked);
     // every piece is there, unfolded, inside its roll and clear of the others
     let mut there = 0;
     let mut lines = t.lines();
@@ -1422,7 +1465,7 @@ fn opens_flat(t: &str, b: Sheet) {
         assert!((r[0] - x0 - x1).abs() < 0.6 && (r[2] - x0 - x2).abs() < 0.6 && (r[3] + d1).abs() < 0.6 && (r[1] + d2).abs() < 0.6, "{l}: {r:?} instead of {x1} to {x2}, {d1} to {d2}");
         there += 1;
     }
-    assert_eq!(there, b.garments[0].panels.len());
+    assert_eq!(there, panels);
     for y in b.yardage {
         lie_apart(&y.name, y, b.flats);
     }
@@ -1514,7 +1557,7 @@ fn exports_are_complete_and_open_flat() {
     // every mark is there twice, with its number
     let a = &b.padding.foam.assembly;
     // on a picture from the front no letter shows from the other side of the body
-    let cam = |yaw| crate::render::Camera { yaw, pitch: 0.0, dist: 420.0, target: v3(0.0, 80.0, 0.0), fov: 0.6 };
+    let cam = |yaw| crate::render::Camera { yaw, pitch: 0.0, dist: 420.0, target: v3(0.0, 80.0, 0.0), fov: 0.6, clip: crate::render::FAR, close: crate::render::FAR };
     let shown = |yaw| a.tags(g, Some(&b.person.body), &cam(yaw), (600.0, 800.0), 20.0).into_iter().map(|t| a.joins[t.0].place).collect::<Vec<_>>();
     let (front, back) = (shown(0.0), shown(3.14));
     assert!(front.contains(&"at the front") && !front.contains(&"at the back") && !front.contains(&"around the base"), "{front:?}");
@@ -1676,6 +1719,11 @@ impl Hand {
     fn click(&mut self, text: &str) {
         self.click_at(self.find(text));
     }
+    fn scroll(&mut self, at: egui::Pos2, by: f32) {
+        self.frame(vec![egui::Event::PointerMoved(at)]);
+        self.frame(vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, by), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() }]);
+        self.frames(30);
+    }
     fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
         for pressed in [true, false] {
             let held = if pressed { modifiers } else { Default::default() };
@@ -1701,9 +1749,17 @@ fn window_clicks_types_drags_and_undoes() {
     h.settle();
     assert_eq!(h.app.built.garments[0].name, "Fursuit");
     assert!(h.app.has_changes());
-    // tails are in one list on a tab of their own
+    // it is shown without its fur, to see the shape and the seams
+    assert!(!h.app.layers.fur);
+    // tails are in one list on a tab of their own, which is there only with a tail
     let first = h.app.st.clone();
+    let there = |h: &Hand, tab: &str| h.texts().iter().any(|t| t.0 == tab && (t.1.center().y - main_tab(h, "Export").y).abs() < 2.0);
+    assert!(there(&h, "Tail") && !there(&h, "Padding") && !there(&h, "Paws"));
     h.click("Tail");
+    assert!(h.app.st.tail.style == TailStyle::None && !there(&h, "Tail"));
+    h.click("Tail");
+    assert!(h.app.st == first && there(&h, "Tail"));
+    h.click_at(main_tab(&h, "Tail"));
     h.click(first.tail.style.label());
     h.click(TailStyle::Raccoon.label());
     let raccoon = h.app.st.clone();
@@ -1722,8 +1778,11 @@ fn window_clicks_types_drags_and_undoes() {
     h.settle();
 
     // dragging a slider shows drafts on the way and is one step to undo
+    h.click_at(main_tab(&h, "Outfit"));
+    h.frames(2);
     h.click("Padding");
-    assert_eq!(h.app.st.suit.on, PadsOn::default());
+    h.click_at(main_tab(&h, "Padding"));
+    assert!(h.app.st.suit.on == PadsOn::default() && h.app.st.suit.padded);
     h.click("Hips");
     assert!(h.app.st.suit.on == PadsOn { hips: true, ..Default::default() } && h.app.st.suit.pads.hips < 6.0);
     let raccoon = h.app.st.clone();
@@ -1759,12 +1818,13 @@ fn window_clicks_types_drags_and_undoes() {
     h.click("Sleeves");
     h.click("Full suit");
     h.click("Padding");
-    h.click("Off");
     h.settle();
-    assert!(h.app.built.litres < 0.1);
-    h.click("On");
+    assert!(h.app.built.litres < 0.1 && !there(&h, "Padding"));
+    h.click("Padding");
     h.settle();
     assert!(h.app.built.litres > 1.5 && h.app.st == raccoon, "{}", h.app.built.litres);
+    h.click_at(main_tab(&h, "Padding"));
+    h.frames(2);
     // digitigrade legs are one switch, with their settings below it
     assert!(!h.texts().iter().any(|t| t.0 == "Thighs"));
     h.click("Digitigrade legs");
@@ -1777,7 +1837,8 @@ fn window_clicks_types_drags_and_undoes() {
     h.click("No calves");
     h.settle();
     assert!(h.app.built.garments[0].edges.iter().any(|e| e.name == "Below knee R"));
-    h.click("Padding");
+    h.click_at(main_tab(&h, "Padding"));
+    h.frames(2);
     assert!(!h.texts().iter().any(|t| t.0 == "Calves" || t.0 == "Hock"));
     h.click("Digitigrade legs");
     assert!(h.app.st.suit.on == PadsOn { hips: true, ..Default::default() } && !h.app.st.suit.digi);
@@ -1787,24 +1848,34 @@ fn window_clicks_types_drags_and_undoes() {
     h.settle();
     assert_eq!(h.app.st, raccoon);
 
-    // every option of the view is in one menu that stays open
-    h.click("👁 Visibility ▾");
+    // what is switched all the time has its own buttons, and the rest is in one menu that stays open
+    let bar = |h: &Hand, name: &str| h.texts().iter().filter(|t| t.0 == name).map(|t| t.1.center()).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_else(|| panic!("no {name}"));
     let was = h.app.layers;
-    h.click("Fur");
+    for name in ["Filling", "Fur", "See-through"] {
+        assert!((bar(&h, name).y - h.find("👁 Visibility ▾").y).abs() < 4.0, "{name} is not in the top bar");
+    }
+    h.click("👁 Visibility ▾");
+    for name in ["Fur", "See-through"] {
+        assert_eq!(h.texts().iter().filter(|t| t.0 == name).count(), 1, "{name}");
+    }
+    h.click("Pieces");
     h.click("Tape lines");
-    assert!(h.app.layers.fur != was.fur && h.app.layers.tapes != was.tapes && h.app.layers.seams == was.seams);
-    // padding under a closed suit would not be seen
-    h.click_at(h.texts().iter().filter(|t| t.0 == "Padding").map(|t| t.1.center()).min_by(|a, b| a.x.total_cmp(&b.x)).unwrap());
-    assert!(h.app.layers.padding && h.app.layers.see_through);
-    h.click("See-through");
-    assert!(h.app.layers.padding && !h.app.layers.see_through);
-    h.click_at(h.texts().iter().filter(|t| t.0 == "Padding").map(|t| t.1.center()).min_by(|a, b| a.x.total_cmp(&b.x)).unwrap());
-    assert!(!h.app.layers.padding && h.app.layers == Layers { fur: !was.fur, tapes: !was.tapes, ..was });
-    h.click("Fur");
+    assert!(h.app.layers.panels != was.panels && h.app.layers.tapes != was.tapes && h.app.layers.seams == was.seams);
+    h.click("Pieces");
     h.click("Tape lines");
     h.key(egui::Key::Escape, Default::default());
     h.frames(2);
     assert!(!h.texts().iter().any(|t| t.0 == "Tape lines"));
+    h.click("Fur");
+    assert!(h.app.layers == Layers { fur: !was.fur, ..was });
+    // filling under a closed suit would not be seen
+    h.click_at(bar(&h, "Filling"));
+    assert!(h.app.layers.padding && h.app.layers.see_through);
+    h.click("See-through");
+    assert!(h.app.layers.padding && !h.app.layers.see_through);
+    h.click_at(bar(&h, "Filling"));
+    h.click("Fur");
+    assert!(h.app.layers == was);
 
     // arms and legs have colors of their own
     h.click("Colors");
@@ -1882,14 +1953,165 @@ fn window_clicks_types_drags_and_undoes() {
     h.click("Outfit");
     h.frames(2);
     h.click("Tail");
-    h.click(TailStyle::Raccoon.label());
-    h.click("No tail");
-    assert!(h.app.has_changes());
+    assert!(h.app.has_changes() && h.app.st.tail.style == TailStyle::None);
     h.app.open(&p);
     h.frames(2);
     assert_eq!(h.app.st, kept);
     assert!(!h.app.has_changes());
     std::fs::remove_file(&p).unwrap();
+}
+
+/// The same with every number, switch and color in it changed.
+fn changed<T: serde::Serialize + serde::de::DeserializeOwned>(x: &T) -> T {
+    fn go(v: &mut serde_json::Value) {
+        use serde_json::Value as V;
+        match v {
+            V::Bool(b) => *b = !*b,
+            V::Number(n) if n.is_f64() => *v = (n.as_f64().unwrap() + 0.125).into(),
+            V::Number(n) => *v = (n.as_i64().unwrap() + 1).into(),
+            V::Array(a) => a.iter_mut().for_each(go),
+            V::Object(o) => o.values_mut().for_each(go),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(x).unwrap();
+    go(&mut v);
+    serde_json::from_value(v).unwrap()
+}
+
+/// Whatever is taken off and put on again is as it was, with everything that was set on it.
+#[test]
+fn what_is_taken_off_comes_back_as_it_was() {
+    let same = |a: &State, b: &State, what: &str| {
+        let [a, b] = [a, b].map(|s| serde_json::to_value(s).unwrap());
+        for (k, v) in a.as_object().unwrap() {
+            assert_eq!(v, &b[k], "{what}: {k}");
+        }
+        assert_eq!(a, b, "{what}");
+    };
+    for top in [TopStyle::None, TopStyle::Dress, TopStyle::Spandex, TopStyle::Fursuit] {
+        let mut st = suited(Measurements::sized(BodyBase::Female, 2), top);
+        st.pick_bottom(BottomStyle::Skirt);
+        st.pick_tail(TailStyle::Fox);
+        st.put_on_hands(true);
+        st.put_on_feet(true);
+        st.pick_foot(FootStyle::Hooves);
+        st.paws.hands.right = Some(st.paws.hands.colors());
+        // everything set by hand
+        let on = |mut s: State| {
+            (s.paws.hands.on, s.paws.feet.on) = (true, true);
+            s
+        };
+        if top == TopStyle::Dress {
+            st.top = changed(&st.top);
+        }
+        let filling = st.suit.filling;
+        st = on(State { suit: SuitParams { filling, ..changed(&st.suit) }, tail: changed(&st.tail), paws: changed(&st.paws), bottom: changed(&st.bottom), kept: Default::default(), ..st });
+        (st.m.arm_angle, st.m.leg_angle) = (30.0, 3.0);
+        // saved and opened in between, and other things worn in between
+        let again = |s: &State| match serde_json::from_str::<serde_json::Value>(&s.to_text(&Setup::default())).map(|v| serde_json::from_value::<State>(v["project"].clone())) {
+            Ok(Ok(s)) => s,
+            e => panic!("{e:?}"),
+        };
+        type Do = fn(&mut State);
+        let ways: [(&str, Do, Do); 9] = [
+            ("hands", |s| s.put_on_hands(false), |s| s.put_on_hands(true)),
+            ("feet", |s| s.put_on_feet(false), |s| s.put_on_feet(true)),
+            ("tail", |s| s.put_on_tail(false), |s| s.put_on_tail(true)),
+            ("bottom", |s| s.pick_bottom(BottomStyle::None), |s| s.pick_bottom(BottomStyle::Skirt)),
+            ("another bottom", |s| s.pick_bottom(BottomStyle::Shorts), |s| s.pick_bottom(BottomStyle::Skirt)),
+            ("another tail", |s| s.pick_tail(TailStyle::Shark), |s| s.pick_tail(TailStyle::Fox)),
+            ("socks", |s| s.pick_foot(FootStyle::Sock), |s| s.pick_foot(FootStyle::Hooves)),
+            ("low", |s| s.pick_foot(FootStyle::Low), |s| s.pick_foot(FootStyle::Hooves)),
+            ("calf", |s| s.fill_calf(!s.paws.feet.calf, 30.0), |s| s.fill_calf(!s.paws.feet.calf, 30.0)),
+        ];
+        for (name, off, back) in ways {
+            let mut s = st.clone();
+            off(&mut s);
+            assert!(s != st, "{name}");
+            s = again(&s);
+            back(&mut s);
+            s.kept = Default::default();
+            same(&st, &s, &format!("{top:?}, {name}"));
+        }
+        // all of it at once, in any order
+        let mut s = st.clone();
+        ways[..4].iter().for_each(|w| w.1(&mut s));
+        if top != TopStyle::None {
+            s.pick_top(TopStyle::None);
+            s = again(&s);
+            s.pick_top(top);
+        }
+        ways[..4].iter().rev().for_each(|w| w.2(&mut s));
+        same(&st, &s, &format!("{top:?}, all"));
+        // through every other top
+        for other in TopStyle::ALL.into_iter().filter(|o| *o != top && top != TopStyle::None) {
+            let mut s = st.clone();
+            s.pick_top(other);
+            s.pick_top(top);
+            let suit = if top.is_suit() { &st } else { &s }.suit.clone();
+            same(&State { kept: Default::default(), suit, tail: s.tail.clone(), m: s.m.clone(), ..st.clone() }, &State { kept: Default::default(), ..s.clone() }, &format!("{top:?} after {other:?}"));
+            assert_eq!(TailParams { belt: st.tail.belt, ..s.tail }, st.tail);
+        }
+    }
+    // the first time, all of it is in the colors of the suit
+    let mut st = suited(Measurements::sized(BodyBase::Female, 2), TopStyle::Fursuit);
+    st.suit.color = [0.1, 0.2, 0.3];
+    st.color_tail();
+    st.put_on_hands(true);
+    st.put_on_feet(true);
+    assert_eq!((st.paws.hands.color, st.paws.hands.cuff_color, st.paws.feet.color, st.tail.color), (st.suit.mark_color, st.suit.color, st.suit.sock_color, st.suit.color));
+    // the pads of a leg are the ones that were ticked
+    st.set_digi(true);
+    assert!(st.suit.on.thighs && st.suit.on.calves);
+    st.suit.on.calves = false;
+    st.set_digi(false);
+    st.set_digi(true);
+    assert!(st.suit.on.thighs && !st.suit.on.calves);
+    // a file with things that are not known opens all the same
+    let mut v = serde_json::to_value(&st).unwrap();
+    v["kept"] = serde_json::json!({ "tails": [{ "style": "Whale" }] });
+    let s: State = serde_json::from_value(v).unwrap();
+    assert!(s.kept == Default::default() && s.suit == st.suit);
+}
+
+/// The same with the mouse.
+#[test]
+fn window_puts_things_on_again_as_they_were() {
+    let mut h = Hand::new([1500.0, 940.0], Args { top: Some("fursuit".into()), ..Default::default() });
+    h.settle();
+    h.click("Hand paws");
+    h.click("Feet paws");
+    let p = &mut h.app.st.paws;
+    (p.hands.color, p.hands.cuff_color, p.hands.stuff, p.hands.claw_len, p.feet.color, p.feet.high) = ([0.9, 0.1, 0.1], [0.1, 0.9, 0.1], 1.3, 5.5, [0.1, 0.1, 0.9], 9.0);
+    (h.app.st.suit.pile, h.app.st.suit.color, h.app.st.tail.length, h.app.st.tail.color) = (5.0, [0.2, 0.3, 0.7], 40.0, [0.7, 0.3, 0.2]);
+    h.frames(3);
+    let was = h.app.st.clone();
+    for name in ["Hand paws", "Feet paws", "Tail"] {
+        h.click(name);
+        assert!(h.app.st != was, "{name}");
+        h.click(name);
+        assert!(h.app.st == was, "{name}");
+    }
+    h.click("Fursuit");
+    h.click("None");
+    assert_eq!(h.app.st.top.style, TopStyle::None);
+    let list = h.texts().iter().filter(|t| t.0 == "None").map(|t| t.1.center()).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    h.click_at(list);
+    h.click("Fursuit");
+    assert!(h.app.st == was);
+    // the colors of a right paw that has its own
+    h.app.on_feet = false;
+    h.click_at(main_tab(&h, "Paws"));
+    h.app.st.paws.hands.right = Some(crate::paws::HandColors { fur: [1.0; 3], ..was.paws.hands.colors() });
+    h.frames(2);
+    let was = h.app.st.clone();
+    let side = main_tab(&h, "Paws") + egui::vec2(0.0, 300.0);
+    (0..6).for_each(|_| h.scroll(side, -400.0));
+    h.click("Right paw in other colors");
+    assert_eq!(h.app.st.paws.hands.right, None);
+    h.click("Right paw in other colors");
+    assert!(h.app.st == was);
 }
 
 #[test]
@@ -1947,6 +2169,13 @@ fn window_lists_every_file_before_it_exports() {
     assert!(!h.app.export_opt.has(Item::WorkSheet) && h.app.export_opt.has(Item::FoamSvg));
     h.click("A4");
     let n = files(&h.app.built, "x", &h.app.export_opt).len();
+    // (the window gets smaller when the layout is found, and its buttons move)
+    let t = std::time::Instant::now();
+    while h.app.packer.busy() {
+        assert!(t.elapsed().as_secs() < 60, "never finished the layout");
+        h.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     h.click(&format!("Export {n} files…"));
     h.frames(3);
     h.find("No folder chosen yet");
@@ -1983,31 +2212,79 @@ fn window_lists_every_file_before_it_exports() {
 #[test]
 fn window_texts_fit_in_every_tab_and_size() {
     std::thread::scope(|s| {
+        for (size, inch, hands, feet) in [([1500.0, 940.0], false, "five,slits,wrist", "digitigrade,claws"), ([960.0, 600.0], true, "hooves,hard,sewn", "hooves,hard,foam"), ([960.0, 600.0], true, "four", "sock,sewn"), ([1280.0, 720.0], true, "", "low,foam"), ([960.0, 600.0], false, "four,print", "")] {
+            s.spawn(move || {
+                let some = |t: &str| (!t.is_empty()).then(|| t.to_string());
+                let mut h = Hand::new(size, Args { inch, top: Some("fursuit".into()), pads: some("hips"), hands: some(hands), feet: some(feet), ..Default::default() });
+                // (with all there is to see)
+                let p = &mut h.app.st.paws;
+                (p.hands.right, p.feet.right) = (Some(p.hands.colors()), Some(p.feet.colors()));
+                h.app.on_feet = false;
+                for tab in ["Outfit", "Colors", "Padding", "Tail", "Paws", "Filling", "Check", "Export"].into_iter().filter(|t| *t != "Paws" || h.app.st.paws.hands.on || h.app.st.paws.feet.on).collect::<Vec<_>>() {
+                    tab_texts_fit(&mut h, tab, hands);
+                    if tab == "Paws" && !feet.is_empty() {
+                        if !hands.is_empty() {
+                            let at = h.texts().iter().filter(|t| t.0 == "Feet paws").map(|t| t.1.center()).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+                            h.click_at(at);
+                        }
+                        assert!(h.app.on_feet);
+                        tab_texts_fit(&mut h, tab, feet);
+                    }
+                }
+                // one row of tabs
+                let y: Vec<f32> = ["Outfit", "Paws", "Export"].iter().map(|n| main_tab(&h, n).y).collect();
+                assert!(size[0] < 1200.0 || y.iter().all(|v| (v - y[0]).abs() < 2.0), "{size:?}: {y:?}");
+            });
+        }
+    });
+    std::thread::scope(|s| {
         for (size, inch, covers) in [([1500.0, 940.0], false, "full-suit"), ([960.0, 600.0], true, "full-suit"), ([960.0, 600.0], true, "sleeves-and-legs"), ([960.0, 600.0], false, ""), ([1280.0, 720.0], true, "")] {
             s.spawn(move || {
                 let args = Args { inch, top: (!covers.is_empty()).then(|| "fursuit".into()), covers: Some(covers.into()), pads: Some("all".into()), show: Some("liner".into()), ..Default::default() };
                 let mut h = Hand::new(size, args);
                 h.app.st.suit.filling.liner = true;
-                for group in ["Hands", "Head", "Arms", "Lower body", "Upper body", "Lengths"] {
+                for group in ["Feet", "Hands", "Head", "Arms", "Lower body", "Upper body", "Lengths"] {
                     h.click(group);
                 }
-                for tab in ["Outfit", "Colors", "Padding", "Tail", "Filling", "Check", "Export"] {
-                    // (the main tabs are the first texts with their names)
-                    let at = h.texts().iter().filter(|t| t.0 == tab && t.1.center().x > size[0] - 380.0).map(|t| t.1.center()).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
-                    h.click_at(at);
-                    h.settle();
-                    h.frames(12);
-                    for (t, r, clip) in h.texts() {
-                        // scrolled out of sight is fine, cut off at the side is not
-                        let seen = clip.intersect(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size));
-                        if !r.is_negative() && r.center().y > seen.top() && r.center().y < seen.bottom() && !t.trim().is_empty() {
-                            assert!(r.left() > seen.left() - 1.5 && r.right() < seen.right() + 1.5, "{size:?} {covers} {tab}: \"{t}\" at {r:?} is cut off by {seen:?}");
-                        }
+                let suit = !covers.is_empty();
+                for tab in ["Outfit", "Colors", "Padding", "Tail", "Filling", "Check", "Export"].into_iter().filter(|t| suit || !matches!(*t, "Padding" | "Tail")) {
+                    tab_texts_fit(&mut h, tab, covers);
+                    if tab == "Check" && suit {
+                        // the girths come last and are closed at first
+                        let y = |h: &Hand, name: &str| h.texts().iter().filter(|t| t.0 == name && t.1.center().x > h.size.x - 380.0 && t.2.contains(t.1.center())).map(|t| t.1.center().y).next();
+                        assert!(y(&h, "Fabric needed").is_some() && y(&h, "Girths").is_none());
+                        h.scroll(egui::pos2(size[0] - 150.0, 300.0), -20000.0);
+                        assert!(y(&h, "Seams").unwrap_or(0.0) < y(&h, "Girths").unwrap() && y(&h, "Waist").is_none());
+                        h.click("Girths");
+                        h.frames(3);
+                        h.scroll(egui::pos2(size[0] - 150.0, 300.0), -20000.0);
+                        assert!(y(&h, "Waist").is_some());
+                        tab_texts_fit(&mut h, tab, covers);
+                        h.click("Girths");
+                        assert!(y(&h, "Waist").is_none());
                     }
                 }
             });
         }
     });
+}
+
+/// (the main tabs are the first texts with their names)
+fn main_tab(h: &Hand, tab: &str) -> egui::Pos2 {
+    h.texts().iter().filter(|t| t.0 == tab && t.1.center().x > h.size.x - 380.0).map(|t| t.1.center()).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_else(|| panic!("no tab {tab}"))
+}
+
+fn tab_texts_fit(h: &mut Hand, tab: &str, who: &str) {
+    h.click_at(main_tab(h, tab));
+    h.settle();
+    h.frames(12);
+    for (t, r, clip) in h.texts() {
+        // scrolled out of sight is fine, cut off at the side is not
+        let seen = clip.intersect(egui::Rect::from_min_size(egui::Pos2::ZERO, h.size));
+        if !r.is_negative() && r.center().y > seen.top() && r.center().y < seen.bottom() && !t.trim().is_empty() {
+            assert!(r.left() > seen.left() - 1.5 && r.right() < seen.right() + 1.5, "{:?} {who} {tab}: \"{t}\" at {r:?} is cut off by {seen:?}", h.size);
+        }
+    }
 }
 
 /// How long an update takes. Run it alone: `cargo test speed -- --ignored --nocapture`
@@ -2043,7 +2320,7 @@ fn a_tail_can_stay_empty() {
         let mut st = State::default();
         st.pick_top(TopStyle::Fursuit);
         st.pick_tail(TailStyle::Husky);
-        (st.tail.belt, st.suit.filling.make, st.suit.on.hips) = (belt, make, padded);
+        (st.tail.belt, st.suit.filling.make, st.suit.on.hips, st.suit.padded) = (belt, make, padded, padded);
         let full = build(&st, false, None);
         st.tail.empty = true;
         let b = build(&st, false, None);
@@ -2113,9 +2390,12 @@ fn sends_garment_and_filling_with_names_that_stay() {
     plain.tail.style = TailStyle::None;
     let (shirt, shirt_m) = (State::from_args(&args("tshirt", None, Some("trousers"), false, "foam")), State::from_args(&args("tshirt", None, Some("trousers"), true, "foam")));
     let print = State::from_args(&args("fursuit", Some("dragon"), None, false, "print"));
+    let paws = |hands: &str, feet: &str, male: bool| State::from_args(&Args { hands: Some(hands.into()), feet: Some(feet.into()), ..args("fursuit", None, None, male, "foam") });
+    let paws_calf = paws("four", "digitigrade,foam,calf", false);
+    let (paws_a, paws_b, paws_c, paws_d) = (paws("four", "digitigrade,foam", false), paws("four,sewn", "digitigrade,foam,sewn", true), paws("hooves", "hooves", false), paws("five,slits,wrist", "low,claws", false));
     let both = [Item::SendGarment, Item::SendFilling];
     let all: Vec<(&str, &State, &[Item])> =
-        vec![("suit", &suit, &both), ("bigger", &bigger, &both), ("plain", &plain, &both), ("garment", &suit, &both[..1]), ("filling", &bigger, &both[1..]), ("shirt", &shirt, &both), ("shirt_m", &shirt_m, &both), ("print", &print, &both)];
+        vec![("suit", &suit, &both), ("bigger", &bigger, &both), ("plain", &plain, &both), ("garment", &suit, &both[..1]), ("filling", &bigger, &both[1..]), ("shirt", &shirt, &both), ("shirt_m", &shirt_m, &both), ("print", &print, &both), ("paws", &paws_a, &both), ("paws_sewn", &paws_b, &both), ("paws_hooves", &paws_c, &both), ("paws_five", &paws_d, &both), ("paws_calf", &paws_calf, &both)];
     let sent: Vec<(String, String)> = std::thread::scope(|s| {
         let jobs: Vec<_> = all
             .iter()

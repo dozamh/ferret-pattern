@@ -12,6 +12,7 @@ use crate::flat;
 use crate::garment::*;
 use crate::geom::*;
 use crate::marks::Assembly;
+use crate::paws::{self, Shod};
 use crate::project::{Cuts, FOAM, LINER, Lay, lay_all};
 use crate::suit::{Chest, Filling, Form, Make, SuitParams, Zone};
 use crate::tail::{self, Core};
@@ -30,8 +31,9 @@ const SLIT: f32 = 1.2;
 #[derive(Clone)]
 pub struct Solid {
     pub name: String,
-    /// what fills a tail, not a pad
+    /// what fills a tail or a foot paw, not a pad
     pub tail: bool,
+    pub paw: bool,
     /// the outside, then the inside, then the border between them; of a tail the outside and its base
     pub mesh: QuadMesh,
     /// faces on the outside, and just as many on the inside
@@ -41,6 +43,47 @@ pub struct Solid {
     pub thick: f32,
     /// width, height and depth (cm)
     pub size: V3,
+    /// Which way is up when it is printed, if that is not the way it is worn.
+    pub stand: Option<V3>,
+}
+
+/// A place on a part that is turned so that `up` is on top.
+pub fn upright(p: V3, up: V3) -> V3 {
+    let y = up.norm();
+    let x = if y.x.abs() < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 0.0, 1.0) };
+    let x = (x - y * x.dot(y)).norm();
+    v3(p.dot(x), p.dot(y), p.dot(x.cross(y)))
+}
+
+impl Solid {
+    /// Any closed mesh as a part.
+    pub fn closed(name: &str, mut mesh: QuadMesh) -> Solid {
+        mesh.nrm = normals(&mesh.pos, &mesh.quads);
+        let (lo, hi) = bounds(&mesh.pos);
+        let size = hi - lo;
+        Solid { name: name.into(), tail: false, paw: true, faces: mesh.quads.len(), litres: litres(&mesh), thick: size.x.min(size.y).min(size.z), size, stand: None, mesh }
+    }
+    /// Printed with the side `up` on top.
+    pub fn standing(mut self, up: V3) -> Solid {
+        self.stand = Some(up);
+        let (lo, hi) = bounds(&self.mesh.pos.iter().map(|p| upright(*p, up)).collect::<Vec<_>>());
+        self.size = hi - lo;
+        self
+    }
+    /// The same part, or its mirror image, with another name.
+    pub fn side(&self, name: &str, mirror: bool) -> Solid {
+        let mut s = Solid { name: name.into(), ..self.clone() };
+        if mirror {
+            s.mesh.pos.iter_mut().chain(&mut s.mesh.nrm).for_each(|p| *p = p.mirror_x());
+            s.mesh.quads.iter_mut().for_each(|q| q.reverse());
+            s.stand = s.stand.map(|v| v.mirror_x());
+        }
+        s
+    }
+    /// Under the suit.
+    pub fn is_pad(&self) -> bool {
+        !self.tail && !self.paw
+    }
 }
 
 #[derive(Default)]
@@ -57,7 +100,7 @@ pub struct Padding {
 impl Padding {
     /// Under the suit, without the tail.
     pub fn litres(&self) -> f32 {
-        self.solids.iter().filter(|c| !c.tail).fold(0.0, |s, c| s + c.litres)
+        self.solids.iter().filter(|c| c.is_pad()).fold(0.0, |s, c| s + c.litres)
     }
     /// All parts in one mesh for the picture, with an edge along the borders.
     pub fn view(&self) -> QuadMesh {
@@ -744,6 +787,8 @@ fn charts<'a>(form: &'a Form<'a>, s: &'a SuitParams) -> Vec<Chart<'a>> {
         let top = lm.crotch + 33.0 * u;
         let low = if legs.thigh.is_none() { lm.crotch - 26.0 * u } else { lerp(lm.ankle, lm.knee, 0.5).max(s.leg_end(b) + 0.3) };
         let joined = legs.calf.is_some();
+        // (sewn to feet paws with a calf it goes on into that)
+        let closed_low = joined || s.boots.is_some_and(|q| q.calf.is_some());
         let low = move |v: f32| if joined { knee(v) + 0.25 } else { low };
         let closed = legs.thigh.is_some();
         out.push(Chart {
@@ -757,7 +802,7 @@ fn charts<'a>(form: &'a Form<'a>, s: &'a SuitParams) -> Vec<Chart<'a>> {
             limit: anywhere(),
             ring: Box::new(move |k, v| {
                 let y = lerp(low(v), top, k);
-                let below = if joined { 1.0 } else { (y - lm.knee - 1.0 * u) * 0.12 };
+                let below = if closed_low { 1.0 } else { (y - lm.knee - 1.0 * u) * 0.12 };
                 if closed { below.min((lm.crotch - 3.0 * u - y) * 0.12) } else { -1.0 }
             }),
             down,
@@ -907,7 +952,7 @@ fn solids(charts: &[Chart], form: &Form, s: &SuitParams, fine: bool) -> Vec<Soli
         let mesh = skin.solid();
         let (lo, hi) = bounds(&mesh.pos);
         let thick = skin.out.iter().map(|&p| form.body.parts(p, c.skin) - least.gap).fold(0.0, f32::max);
-        let one = Solid { name: c.name.clone(), tail: false, faces: skin.faces.len(), litres: litres(&mesh), thick, size: hi - lo, mesh };
+        let one = Solid { name: c.name.clone(), tail: false, paw: false, faces: skin.faces.len(), litres: litres(&mesh), thick, size: hi - lo, stand: None, mesh };
         if skin.whole {
             out.push(one);
         } else {
@@ -940,7 +985,7 @@ fn shells(charts: &[Chart], form: &Form, s: &SuitParams) -> Vec<Solid> {
         skin.mend();
         let mesh = skin.solid();
         let (lo, hi) = bounds(&mesh.pos);
-        let one = Solid { name: format!("{} liner", c.name), tail: false, faces: skin.faces.len(), litres: litres(&mesh), thick: SHELL, size: hi - lo, mesh };
+        let one = Solid { name: format!("{} liner", c.name), tail: false, paw: false, faces: skin.faces.len(), litres: litres(&mesh), thick: SHELL, size: hi - lo, stand: None, mesh };
         Some(if skin.whole {
             vec![one]
         } else {
@@ -1179,6 +1224,17 @@ fn joins(faces: &[[u32; 4]], cut: &Cut, outside: &[V3]) -> Vec<[V3; 2]> {
     out
 }
 
+/// The seams of finished pieces, just outside of them.
+fn seam_lines(g: &Garment) -> Vec<[V3; 2]> {
+    let w = g.weld();
+    let nrm = normals(&w.pos, &w.faces);
+    let at = |s: &Seam, i: usize| {
+        let k = w.map[s.a.panel][s.a.idx[i]] as usize;
+        w.pos[k] + nrm[k] * 0.9
+    };
+    g.seams.iter().flat_map(|s| (1..s.a.idx.len()).map(move |i| [at(s, i - 1), at(s, i)])).collect()
+}
+
 /// Names from where the pieces lie: "Thigh outside front", "Belly upper left".
 fn piece_names(c: &Chart, s: &Skin, labels: &[u8], layer: usize) -> Vec<String> {
     let n = labels.iter().copied().max().map_or(0, |l| l as usize + 1);
@@ -1236,7 +1292,7 @@ fn tail_solid(core: &Core, draft: bool) -> Solid {
     let disc = core.base(&left.p[..n]);
     let faces = left.faces.len() * 2;
     let right = left.mirrored("");
-    let mut g = Garment { name: String::new(), panels: vec![left, right, disc], seams: vec![], edges: vec![], fabrics: vec![] };
+    let mut g = Garment { name: String::new(), panels: vec![left, right, disc], seams: vec![], edges: vec![], fabrics: vec![], marks: vec![] };
     let whole: Vec<usize> = (0..n).collect();
     let mut sew = |a: usize, ia: Vec<usize>, b: usize, ib: Vec<usize>| g.seams.push(Seam { name: String::new(), a: EdgeRef { panel: a, idx: ia }, b: EdgeRef { panel: b, idx: ib } });
     for e in core.edges() {
@@ -1269,27 +1325,29 @@ fn tail_solid(core: &Core, draft: bool) -> Solid {
         }
     }
     let (lo, hi) = bounds(&mesh.pos);
-    Solid { name: "Tail".into(), tail: true, faces, litres: litres(&mesh), thick: 2.0 * core.thick(), size: hi - lo, mesh }
+    Solid { name: "Tail".into(), tail: true, paw: false, faces, litres: litres(&mesh), thick: 2.0 * core.thick(), size: hi - lo, stand: None, mesh }
 }
 
 fn bounds(p: &[V3]) -> (V3, V3) {
     p.iter().fold((v3(1e9, 1e9, 1e9), v3(-1e9, -1e9, -1e9)), |(a, b), p| (v3(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)), v3(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))))
 }
 
-/// The filling of a suit and of a tail. A draft has the solids only, and those in a coarser net.
-pub fn build_padding(form: &Form, s: &SuitParams, core: Option<&Core>, draft: bool) -> Padding {
+/// The filling of a suit, of a tail and of feet paws. A draft has the solids only, and those in a
+/// coarser net.
+pub fn build_padding(form: &Form, s: &SuitParams, core: Option<&Core>, feet: Option<&Shod>, draft: bool) -> Padding {
     let charts = if form.is_bare() { vec![] } else { charts(form, s) };
     let mut out = Padding { solids: solids(&charts, form, s, !draft), ..Default::default() };
     out.solids.extend(core.map(|c| tail_solid(c, draft)));
     if !draft {
         part(&mut out.solids);
     }
+    out.solids.extend(feet.iter().flat_map(|f| paws::fill_solids(form, f, draft)));
     if draft {
         return out;
     }
     if s.filling.liner {
         let all: Vec<Pieces> = par_map(charts.len(), 1, |i| lining(&charts[i], form, s)).into_iter().flatten().collect();
-        out.liner = collect(all, None, "Liner", Fabric { name: "Liner".into(), color: LINER, pile: 0.0 }, 0.0, Lay::CLOTH);
+        out.liner = collect(all, None, "Liner", Fabric { name: "Liner".into(), color: LINER, pile: 0.0, sheet: 0.0 }, 0.0, Lay::CLOTH);
     }
     if s.filling.make == Make::Print {
         if s.filling.liner {
@@ -1299,7 +1357,8 @@ pub fn build_padding(form: &Form, s: &SuitParams, core: Option<&Core>, draft: bo
     }
     let mut all: Vec<Pieces> = par_map(charts.len(), 1, |i| pieces(&charts[i], form, s)).into_iter().flatten().collect();
     all.extend(core.iter().flat_map(|c| tail_pieces(c, &s.filling)));
-    out.foam = collect(all, core, "Filling", Fabric { name: "Foam sheet".into(), color: FOAM, pile: 0.0 }, s.filling.sheet, Lay::FOAM);
+    all.extend(feet.and_then(|f| paws::fill_pieces(form, f, s.filling.sheet.clamp(0.3, 10.0))).map(|half| Pieces { joins: seam_lines(&half), half, pair: true }));
+    out.foam = collect(all, core, "Filling", Fabric { name: "Foam sheet".into(), color: FOAM, pile: 0.0, sheet: 0.0 }, s.filling.sheet, Lay::FOAM);
     out
 }
 
@@ -1309,7 +1368,7 @@ fn collect(all: Vec<Pieces>, core: Option<&Core>, name: &str, fabric: Fabric, sh
     if all.is_empty() {
         return out;
     }
-    let mut g = Garment { name: name.into(), panels: vec![], seams: vec![], edges: vec![], fabrics: vec![fabric] };
+    let mut g = Garment { name: name.into(), panels: vec![], seams: vec![], edges: vec![], fabrics: vec![fabric], marks: vec![] };
     for q in &all {
         let first = g.panels.len();
         let n = q.half.panels.len();
@@ -1319,6 +1378,7 @@ fn collect(all: Vec<Pieces>, core: Option<&Core>, name: &str, fabric: Fabric, sh
                 let name = format!("{}{sd}", p.name);
                 g.panels.push(if side == 1 { p.mirrored(name) } else { Panel { name, ..p.clone() } });
             }
+            g.marks.extend(q.half.marks.iter().map(|m| Mark { name: format!("{}{sd}", m.name), panel: m.panel + first + side * n, ..m.clone() }));
             g.seams.extend(q.half.seams.iter().map(|s| Seam { name: format!("{}{sd}", s.name), a: at(&s.a, side), b: at(&s.b, side) }));
             out.joins.extend(q.joins.iter().map(|l| if side == 1 { l.map(|p| p.mirror_x()) } else { *l }));
         }

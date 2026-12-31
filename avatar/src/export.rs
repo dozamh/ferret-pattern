@@ -9,6 +9,7 @@ use crate::foam::Solid;
 use crate::garment::{BottomStyle, Garment, Panel};
 use crate::geom::*;
 use crate::measure::FIELDS;
+use crate::paws::{self, Claws, FootStyle, Sole};
 use crate::project::{APART, Built, ROLL, SELVAGE, Setup, Sheet, base_name};
 use crate::sheets::{self, Paper};
 use crate::suit::{Make, Pads};
@@ -64,6 +65,8 @@ pub enum Item {
     LinerSvg,
     LinerFerret,
     LinerStl,
+    HardStl,
+    HardObj,
     Avatar,
     AvatarStl,
     WorkSheet,
@@ -77,15 +80,16 @@ pub enum Group {
     Garment,
     Padding,
     Liner,
+    Hard,
     Client,
 }
 
 impl Group {
-    pub const ALL: [Group; 6] = [Group::Pattern, Group::Avatar, Group::Garment, Group::Padding, Group::Liner, Group::Client];
+    pub const ALL: [Group; 7] = [Group::Pattern, Group::Avatar, Group::Garment, Group::Padding, Group::Liner, Group::Hard, Group::Client];
 }
 
 impl Item {
-    pub const ALL: [Item; 21] = [
+    pub const ALL: [Item; 23] = [
         Item::SendGarment,
         Item::SendFilling,
         Item::Avatar,
@@ -105,6 +109,8 @@ impl Item {
         Item::LinerSvg,
         Item::LinerFerret,
         Item::LinerStl,
+        Item::HardStl,
+        Item::HardObj,
         Item::WorkSheet,
         Item::Project,
     ];
@@ -116,6 +122,7 @@ impl Item {
             Garment | Seams | PatternPdf | PatternSvg | Ferret => Group::Garment,
             PrintObj | PrintStl | FoamPdf | FoamSvg | FoamGuide | FoamFerret => Group::Padding,
             LinerPdf | LinerSvg | LinerFerret | LinerStl => Group::Liner,
+            HardStl | HardObj => Group::Hard,
             Avatar | AvatarStl => Group::Avatar,
             WorkSheet | Project => Group::Client,
         }
@@ -125,7 +132,7 @@ impl Item {
     pub fn about(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Item::SendGarment => ("Garment", "SEND", "The outfit in 3D and all its pieces, cut and laid out, each color as a fabric of its own"),
-            Item::SendFilling => ("Filling", "SEND", "The padding and the tail's filling in 3D, next to the garment. Foam sheets come with their flat pieces; parts to 3D print have none"),
+            Item::SendFilling => ("Filling", "SEND", "The filling of padding, tail and feet paws in 3D, next to the garment. Foam sheets come with their flat pieces; parts to 3D print have none"),
             Item::Garment => ("Garment mesh", "OBJ", "The outfit in 3D, one group per piece, with its seams as lines"),
             Item::Seams => ("Seam list", "JSON", "Names, lengths and point numbers of all seams in the mesh, for other programs"),
             Item::PatternPdf => ("Pattern pieces, to print", "PDF", "Every piece in true size on ordinary paper, with seam allowance and matching marks"),
@@ -141,6 +148,8 @@ impl Item {
             Item::LinerSvg => ("Liner molds, one drawing", "SVG", "All lining pieces in true size, for a plotter or a cutter"),
             Item::LinerFerret => ("Liner molds for Ferret Pattern", "FPAT", "The lining as a Ferret Pattern project"),
             Item::LinerStl => ("Liner shells, to 3D print", "STL", "The inside of the padding as shells 1.2 mm thick, for a soft filament"),
+            Item::HardStl => ("Claws and hooves, one by one", "STL", "Every claw and hoof in a file of its own, in mm and standing on the plate. For a hard material"),
+            Item::HardObj => ("Claws and hooves, all in place", "OBJ", "The same parts in one file, where they sit on the paws"),
             Item::Avatar => ("Avatar mesh", "OBJ", "The client's body in 3D without any clothes, closed and in true size, for Blender, CLO and others"),
             Item::AvatarStl => ("Avatar, to 3D print", "STL", "The same body in mm, standing on the plate"),
             Item::WorkSheet => ("Work sheet", "TXT", "Measurements, padding, seam lengths and fabric on one page"),
@@ -157,6 +166,7 @@ impl Item {
             Item::FoamPdf | Item::FoamSvg | Item::FoamGuide | Item::FoamFerret => !print && !b.padding.foam.garments.is_empty(),
             Item::LinerPdf | Item::LinerSvg | Item::LinerFerret => !b.padding.liner.garments.is_empty(),
             Item::LinerStl => !b.padding.shells.is_empty(),
+            Item::HardStl | Item::HardObj => !b.hard.is_empty(),
             Item::Avatar | Item::AvatarStl | Item::WorkSheet | Item::Project => true,
             _ => !b.garments.is_empty(),
         }
@@ -175,7 +185,7 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         use Item::*;
-        let items = vec![Garment, Seams, PatternPdf, Ferret, PrintObj, PrintStl, FoamPdf, FoamGuide, LinerPdf, LinerStl, Avatar, WorkSheet];
+        let items = vec![Garment, Seams, PatternPdf, Ferret, PrintObj, PrintStl, FoamPdf, FoamGuide, LinerPdf, LinerStl, HardStl, Avatar, WorkSheet];
         Self { separate_panels: false, units: Units::Cm, paper: Paper::Letter, items }
     }
 }
@@ -219,7 +229,7 @@ pub fn files<'a>(b: &'a Built, stem: &str, opt: &ExportOptions) -> Vec<File<'a>>
         let drawn = |plan: fn(&'a Built) -> Option<Plan<'a>>| -> Maker<'a> { Box::new(move || Ok(drawing::drawing(&plan(b).ok_or_else(gone)?).into_bytes())) };
         let parts = |list: &'a [Solid], add: &mut dyn FnMut(String, Maker<'a>), dir: &str| {
             for q in list {
-                add(format!("{dir}/{}.stl", clean(&q.name)), Box::new(move || Ok(stl(&q.mesh, &q.name))));
+                add(format!("{dir}/{}.stl", clean(&q.name)), Box::new(move || Ok(stl(&q.mesh, q.stand, &q.name))));
             }
         };
         match item {
@@ -244,6 +254,8 @@ pub fn files<'a>(b: &'a Built, stem: &str, opt: &ExportOptions) -> Vec<File<'a>>
             Item::LinerSvg => add(format!("{stem}_liner.svg"), drawn(Plan::liner)),
             Item::LinerFerret => add(format!("{stem}_liner.fpat"), Box::new(move || Ok(ferret_project(b.padding.liner.sheet(), &format!("{}: liner pieces", client(b)), None).into_bytes()))),
             Item::LinerStl => parts(&b.padding.shells, &mut add, &format!("{stem}_liner_stl")),
+            Item::HardStl => parts(&b.hard, &mut add, &format!("{stem}_claws_hooves_stl")),
+            Item::HardObj => add(format!("{stem}_claws_hooves.obj"), Box::new(move || Ok(solids(&b.hard, b, &o).into_bytes()))),
             Item::Avatar => add(avatar_file(b, &stem), Box::new(move || Ok(avatar(b, &o, false)))),
             Item::AvatarStl => add(avatar_file(b, &stem).replace(".obj", ".stl"), Box::new(move || Ok(avatar(b, &o, true)))),
             Item::WorkSheet => add(format!("{stem}_worksheet.txt"), Box::new(move || Ok(work_sheet(b).into_bytes()))),
@@ -281,7 +293,7 @@ pub fn export(obj_path: &Path, b: &Built, opt: &ExportOptions) -> Result<Vec<Pat
 /// The client's body as a closed mesh: an STL file, or OBJ.
 pub fn avatar(b: &Built, opt: &ExportOptions, print: bool) -> Vec<u8> {
     let mesh = b.person.body.build_mesh(0.6);
-    if print { stl(&mesh, "Avatar") } else { solid(&mesh, &format!("Avatar of {}", client(b)), "Avatar", opt.units.scale()).into_bytes() }
+    if print { stl(&mesh, None, "Avatar") } else { solid(&mesh, &format!("Avatar of {}", client(b)), "Avatar", opt.units.scale()).into_bytes() }
 }
 
 fn client(b: &Built) -> String {
@@ -349,13 +361,15 @@ fn garment_mesh(b: &Built, stem: &str, opt: &ExportOptions) -> (String, Value) {
             write_points(&mut out, &QuadMesh { pos: w.pos, quads: w.faces, nrm: vec![] }, s);
         }
         let mut pjson = Vec::new();
+        let flats = b.garments.iter().position(|k| std::ptr::eq(k, g)).map_or(&[][..], |gi| &b.flats[gi]);
         for (pi, p) in g.panels.iter().enumerate() {
+            let strain = flats.get(pi).and_then(|f| f.as_ref()).map(|f| (f.strain * 1000.0).round() / 1000.0);
             let gname = format!("{oname}_{}", clean(&p.name));
             let _ = writeln!(out, "g {gname}");
             for f in &p.faces {
                 face_line(&mut out, corners(f).iter().map(|&i| vidx[pi][i as usize]));
             }
-            pjson.push(json!({"name": p.name, "obj_group": gname, "faces": p.faces.len(), "area_cm2": p.area().round(), "fabric": g.fabrics[p.fabric].name}));
+            pjson.push(json!({"name": p.name, "obj_group": gname, "faces": p.faces.len(), "area_cm2": p.area().round(), "stretch_to_lie_flat": strain, "fabric": g.fabrics[p.fabric].name}));
         }
         let mut sjson = Vec::new();
         for sm in &g.seams {
@@ -383,7 +397,7 @@ fn garment_mesh(b: &Built, stem: &str, opt: &ExportOptions) -> (String, Value) {
                 json!({"name": e.name, "parts": parts})
             })
             .collect();
-        let fjson: Vec<Value> = g.fabrics.iter().zip(g.areas()).map(|(f, a)| json!({"name": f.name, "color": hex(f.color), "pile_cm": f.pile, "area_cm2": a.round()})).collect();
+        let fjson: Vec<Value> = g.fabrics.iter().zip(g.areas()).map(|(f, a)| json!({"name": f.name, "color": hex(f.color), "pile_cm": f.pile, "foam_thickness_cm": f.sheet, "area_cm2": a.round()})).collect();
         gjson.push(json!({"name": g.name, "obj_object": oname, "panels": pjson, "seams": sjson, "open_edges": ejson, "fabrics": fjson}));
     }
     let st = &b.st;
@@ -405,6 +419,7 @@ fn garment_mesh(b: &Built, stem: &str, opt: &ExportOptions) -> (String, Value) {
         "top": st.top,
         "bottom": if st.has_bottom() { json!(st.bottom) } else { Value::Null },
         "suit": if suit { json!(st.suit) } else { Value::Null },
+        "paws": if st.paws.hands.on || st.paws.feet.on { json!(st.paws) } else { Value::Null },
         "tail": if st.tail.style != TailStyle::None { json!(st.tail) } else { Value::Null },
         "filling_litres": b.padding.solids.iter().fold(0.0, |s, c| s + c.litres).round(),
         "garments": gjson,
@@ -447,12 +462,14 @@ fn solid(q: &QuadMesh, title: &str, name: &str, s: f32) -> String {
 }
 
 /// Triangles of a closed shape as a binary STL file for a printer: mm, Z up, standing on the plate.
-fn stl(q: &QuadMesh, name: &str) -> Vec<u8> {
+fn stl(q: &QuadMesh, up: Option<V3>, name: &str) -> Vec<u8> {
+    let turned: Option<Vec<V3>> = up.map(|up| q.pos.iter().map(|p| crate::foam::upright(*p, up)).collect());
+    let pos = turned.as_ref().unwrap_or(&q.pos);
     let mut tris: Vec<[V3; 3]> = Vec::with_capacity(q.quads.len() * 2);
     for f in &q.quads {
-        for t in split_quad(&q.pos, *f) {
+        for t in split_quad(pos, *f) {
             if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] {
-                tris.push(t.map(|i| q.pos[i as usize]).map(|p| v3(p.x, -p.z, p.y) * 10.0));
+                tris.push(t.map(|i| pos[i as usize]).map(|p| v3(p.x, -p.z, p.y) * 10.0));
             }
         }
     }
@@ -479,7 +496,7 @@ fn stl(q: &QuadMesh, name: &str) -> Vec<u8> {
 fn solids(parts: &[Solid], b: &Built, opt: &ExportOptions) -> String {
     let s = opt.units.scale();
     let mut a = String::new();
-    let _ = writeln!(a, "# Filling for {}", client(b));
+    let _ = writeln!(a, "# Parts for {}", client(b));
     let _ = writeln!(a, "# units: {}  up: +Y  front: +Z", opt.units.label());
     let mut base = 1;
     for q in parts {
@@ -530,7 +547,7 @@ pub fn sent_project(b: &Built, opt: &ExportOptions, doc: &str) -> String {
         let mut more: Vec<Garment> = if b.st.suit.filling.make == Make::Print {
             // closed parts: they have a shape, and no flat pieces
             let part = |q: &Solid| Panel { name: q.name.clone(), rows: 0, cols: 0, p: q.mesh.pos.clone(), faces: q.mesh.quads.clone(), flow: vec![], fabric: 0 };
-            vec![Garment { name: "Filling".into(), panels: b.padding.solids.iter().map(part).collect(), seams: vec![], edges: vec![], fabrics: vec![] }]
+            vec![Garment { name: "Filling".into(), panels: b.padding.solids.iter().map(part).collect(), seams: vec![], edges: vec![], fabrics: vec![], marks: vec![] }]
         } else {
             f.garments.clone()
         };
@@ -556,9 +573,26 @@ pub fn sent_project(b: &Built, opt: &ExportOptions, doc: &str) -> String {
 fn role(g: &Garment) -> &'static str {
     match g.name.as_str() {
         "Tail" => "tail",
+        "Hand paws" => "hands",
+        "Feet paws" => "feet",
         n if BottomStyle::ALL.iter().any(|s| s.label() == n) => "bottom",
         _ => "top",
     }
+}
+
+/// The part a piece belongs to: paws are paws, also when they are sewn into the suit. So work on
+/// them in Ferret Pattern is still theirs when that changes.
+fn part_of<'a>(role: &'a str, piece: &str) -> &'a str {
+    match crate::paws::is_paw(piece) {
+        true if role != "filling" => if crate::paws::is_hand(piece) { "hands" } else { "feet" },
+        _ => role,
+    }
+}
+
+/// A line on the joined mesh: a seam, or only a mark on a piece.
+struct Line {
+    at: Vec<usize>,
+    cuts: bool,
 }
 
 /// What a project needs to be brought up to date in Ferret Pattern later.
@@ -596,7 +630,10 @@ fn ferret_project(b: Sheet, title: &str, sent: Option<Sent>) -> String {
         let _ = writeln!(s, "fab {} {} {}", hex(y.color), y.lay.allowance, y.name);
         if let (Some(t), Some(l)) = (&sent, y.pieces.first()) {
             let g = &b.garments[l.garment];
-            let _ = writeln!(s, "fabfit {}/{}", t.roles[l.garment], g.fabrics.get(g.panels[l.panel].fabric).map_or("", |f| f.name.as_str()));
+            // (a fabric of the suit stays one of the suit when paws are cut from it too)
+            let f = g.panels[l.panel].fabric;
+            let first = g.panels.iter().filter(|p| p.fabric == f).find(|p| part_of(t.roles[l.garment], &p.name) == t.roles[l.garment]).unwrap_or(&g.panels[l.panel]);
+            let _ = writeln!(s, "fabfit {}/{}", part_of(t.roles[l.garment], &first.name), g.fabrics.get(f).map_or("", |f| f.name.as_str()));
         }
         let _ = writeln!(s, "fabcanvas 0 {ROLL} {length} 0 0 0 {ROLL} 100 3");
         let _ = writeln!(s, "fabextra {SELVAGE} 0 0 -1 -1 -1 -1");
@@ -604,7 +641,7 @@ fn ferret_project(b: Sheet, title: &str, sent: Option<Sent>) -> String {
     }
     let mut faces = String::new();
     let mut cuts: BTreeSet<(usize, usize)> = BTreeSet::new();
-    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut lines: Vec<Line> = Vec::new();
     let mut n_faces = 0;
     // every triangle: its garment and panel, its points in the file and in the panel
     let mut tris: Vec<((usize, usize), [usize; 3], [usize; 3])> = Vec::new();
@@ -644,18 +681,29 @@ fn ferret_project(b: Sheet, title: &str, sent: Option<Sent>) -> String {
                 }
             }
             if let Some(t) = &sent {
-                let _ = writeln!(names, "sentpiece {first} {} {}", n_faces - first, key(format!("{}/{}", t.roles[gi], p.name)));
+                let _ = writeln!(names, "sentpiece {first} {} {}", n_faces - first, key(format!("{}/{}", part_of(t.roles[gi], &p.name), p.name)));
             }
         }
         for sm in &g.seams {
             let mut line: Vec<usize> = sm.a.idx.iter().map(|&i| base + w.map[sm.a.panel][i] as usize).collect();
             line.dedup();
             if let Some(t) = sent.as_ref().filter(|_| line.len() > 1) {
-                let _ = writeln!(names, "sentseam {} {}", lines.len(), key(format!("{}/{}", t.roles[gi], sm.name)));
+                let _ = writeln!(names, "sentseam {} {}", lines.len(), key(format!("{}/{}", part_of(t.roles[gi], &g.panels[sm.a.panel].name), sm.name)));
             }
             cuts.extend(line.windows(2).map(|k| (k[0].min(k[1]), k[0].max(k[1]))));
             if line.len() > 1 {
-                lines.push(line);
+                lines.push(Line { at: line, cuts: true });
+            }
+        }
+        // where pads and claws go, and openings: lines on the pieces that cut nothing here
+        for m in &g.marks {
+            let mut line: Vec<usize> = m.idx.iter().map(|&i| base + w.map[m.panel][i] as usize).collect();
+            line.dedup();
+            if line.len() > 1 {
+                if let Some(t) = &sent {
+                    let _ = writeln!(names, "sentseam {} {}", lines.len(), key(format!("{}/{}{}", part_of(t.roles[gi], &g.panels[m.panel].name), m.name, if m.cut { ": cut it open" } else { " goes here" })));
+                }
+                lines.push(Line { at: line, cuts: false });
             }
         }
         base += w.pos.len();
@@ -693,7 +741,7 @@ fn ferret_project(b: Sheet, title: &str, sent: Option<Sent>) -> String {
 /// The seams as Ferret Pattern's drawn lines: straight from point to point, with the edges they cut.
 /// Seams without a line are redrawn there as curves, which leave the edges and cut slivers off.
 #[allow(clippy::type_complexity)]
-fn drawn_lines(tris: &[((usize, usize), [usize; 3], [usize; 3])], lines: &[Vec<usize>], n_faces: usize) -> String {
+fn drawn_lines(tris: &[((usize, usize), [usize; 3], [usize; 3])], lines: &[Line], n_faces: usize) -> String {
     // edges are numbered there as the triangles come
     let mut edges: HashMap<(usize, usize), usize> = HashMap::new();
     let mut corner: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -704,12 +752,12 @@ fn drawn_lines(tris: &[((usize, usize), [usize; 3], [usize; 3])], lines: &[Vec<u
             corner.entry(a).or_insert((t, k));
         }
     }
-    let lines: Vec<&Vec<usize>> = lines.iter().filter(|l| l.len() > 1).collect();
     let mut s = String::new();
     let _ = writeln!(s, "drawn {} 0\ndver 2", lines.len());
     for (g, l) in lines.iter().enumerate() {
-        let _ = writeln!(s, "curve seam line 0 {g}");
-        for (t, k) in l.iter().filter_map(|i| corner.get(i)) {
+        let around = !l.cuts && l.at.len() > 3 && l.at[0] == l.at[l.at.len() - 1];
+        let _ = writeln!(s, "curve {} line {} {g}", if l.cuts { "seam" } else { "marking" }, u8::from(around));
+        for (t, k) in l.at[usize::from(around)..].iter().filter_map(|i| corner.get(i)) {
             let at = [0, 1, 2].map(|j| u8::from(j == *k));
             let _ = writeln!(s, "cpt {t} {} {} {}", at[0], at[1], at[2]);
         }
@@ -719,7 +767,10 @@ fn drawn_lines(tris: &[((usize, usize), [usize; 3], [usize; 3])], lines: &[Vec<u
         let _ = writeln!(s, "cpbase {}", row(faces));
     }
     for (g, l) in lines.iter().enumerate() {
-        let on: Vec<usize> = l.windows(2).filter_map(|k| edges.get(&(k[0].min(k[1]), k[0].max(k[1]))).copied()).collect();
+        let on: Vec<usize> = l.at.windows(2).filter_map(|k| edges.get(&(k[0].min(k[1]), k[0].max(k[1]))).copied()).collect();
+        if !l.cuts {
+            let _ = writeln!(s, "cmark {}", row(&on));
+        }
         let _ = writeln!(s, "cedges {g} {}", row(&on));
     }
     s
@@ -781,6 +832,74 @@ fn numbered(tris: &[((usize, usize), [usize; 3], [usize; 3])], cuts: &BTreeSet<(
     out.into_values().filter_map(|(p, first, points)| p.filter(|p| times[p] == 1).map(|p| (p, (first, points)))).collect()
 }
 
+/// Hand and feet paws on the work sheet.
+fn paw_sheet(s: &mut String, b: &Built) {
+    let st = &b.st;
+    let both = |cm: f32| format!("{cm:6.1} cm  {:6.2} in", cm / 2.54);
+    let mut line = |a: &str, t: String| {
+        let _ = writeln!(s, "{a:20}{t}");
+    };
+    let worn = |sewn: bool| if sewn { "Sewn into the suit" } else { "Worn on top" }.to_string();
+    let (h, f) = (&st.paws.hands, &st.paws.feet);
+    let claws = |long: f32, tip: f32, how: Claws| {
+        format!("{}  {}, {:.0} % pointed{}", both(long), how.label().to_lowercase(), tip * 100.0, if how == Claws::Print { "; put them through a hole in the fur from inside and sew them on through the holes of the plate" } else { "" })
+    };
+    if h.on {
+        line("\nHand paws", String::new());
+        line("---------", String::new());
+        line("Style", format!("{}, {}", h.style.label(), worn(st.hands_sewn()).to_lowercase()));
+        if let Some(o) = paws::hand_opening(b) {
+            line("Opening", format!("{}  no zip; the hand needs {} to slip in", both(o), both(b.st.m.hand_tucked).trim()));
+        }
+        if h.stuff > 0.05 || h.back > 0.05 {
+            line("Stuffing, fingers", format!("{}  all around", both(h.stuff)));
+            line("Stuffing, back", both(h.back));
+        } else {
+            line("Stuffing", "none, only in the pads".into());
+        }
+        if h.pads {
+            line("Stuffing, pads", both(h.pad_stuff));
+        }
+        if h.has_claws() {
+            line("Claws", claws(h.claw_len, h.claw_tip, h.claws));
+        }
+        if h.finger_slits || h.wrist_slit {
+            line("Openings", format!("cuts {}; sew fur and lining together around them", [(h.finger_slits, "at the root of every finger"), (h.wrist_slit, "across the wrist, on the palm")].iter().filter(|q| q.0).map(|q| q.1).collect::<Vec<_>>().join(", and ")));
+        }
+        line("Lining", if h.lining { "yes: sew it to the cuff, seams facing the stuffing" } else { "none" }.into());
+    }
+    if f.on {
+        line("\nFeet paws", String::new());
+        line("---------", String::new());
+        line("Style", format!("{}, {}", f.style.label(), worn(st.feet_sewn()).to_lowercase()));
+        line("Sole", if f.sole == Sole::Foam { format!("foam, {}", both(f.thick).trim()) } else { "fabric".into() });
+        if f.has_pads() && f.sole == Sole::Fur {
+            line("Stuffing, pads", both(f.pad_stuff));
+        }
+        if f.has_claws() {
+            line("Claws", claws(f.claw_len, f.claw_tip, f.claws));
+        }
+        if st.calf_in_paws() {
+            line("Calf filling", format!("{}  at the fullest point, in the paws and not in the suit", both(f.calf_fill)));
+        }
+        line("Height", format!("{}  up from the ankle{}", both(f.high.min(paws::boot_most(&b.person.body))), if st.feet_sewn() { "; the legs of the suit end there" } else { "" }));
+        if f.has_hock() {
+            line("Hock", format!("{:.0} % backward, {} above the floor", f.hock * 100.0, both(f.hock_height() * b.person.body.lm.crotch).trim()));
+        }
+        if f.style == FootStyle::Sock {
+            line("Toes", "stuff them lightly with pillow filling".into());
+        }
+        line("Lining", if f.lining { "yes" } else { "none" }.into());
+    }
+    if !b.hard.is_empty() {
+        line("\nClaws and hooves to print", String::new());
+        line("-------------------------", String::new());
+        for c in &b.hard {
+            line(&c.name, format!("{:4.1} x {:4.1} x {:4.1} cm", c.size.x, c.size.z, c.size.y));
+        }
+    }
+}
+
 /// One page for the workshop: what to build and with what.
 fn work_sheet(b: &Built) -> String {
     let st = &b.st;
@@ -812,8 +931,9 @@ fn work_sheet(b: &Built) -> String {
         if st.suit.reduction > 0.0 {
             let _ = writeln!(s, "\nStretch fabric: cut every piece {:.0} % smaller across the stretch.", st.suit.reduction);
         }
-        let mut p = st.suit.foam();
-        let legs = st.suit.leg_pads(&b.person.body);
+        let suit = st.padded_suit();
+        let mut p = suit.foam();
+        let legs = suit.leg_pads(&b.person.body);
         if Pads::FIELDS.iter().any(|f| *(f.get)(&mut p) > 0.05) || legs.thigh.is_some() || legs.calf.is_some() {
             title(&mut s, &format!("Padding, about {:.0} liters", b.litres));
             for f in &Pads::FIELDS {
@@ -891,12 +1011,13 @@ fn work_sheet(b: &Built) -> String {
             }
         }
     }
+    paw_sheet(&mut s, b);
     if b.garments.is_empty() {
         return s;
     }
     title(&mut s, "Fabric, from a roll 150 cm (59 in) wide");
     for y in b.yardage.iter().chain(&b.padding.liner.yardage) {
-        let _ = writeln!(s, "{:20}{:5.2} m   {:5.2} yd   #{}{}", y.name, y.metres, y.metres / 0.9144, hex(y.color), if y.pile > 0.0 { format!("   pile {:.1} cm", y.pile) } else { String::new() });
+        let _ = writeln!(s, "{:20}{:5.2} m   {:5.2} yd   #{}{}", y.name, y.metres, y.metres / 0.9144, hex(y.color), if y.sheet > 0.0 { format!("   foam, {:.1} cm thick", y.sheet) } else if y.pile > 0.0 { format!("   pile {:.1} cm", y.pile) } else { String::new() });
     }
     let _ = writeln!(s, "Packed with 1 cm seam allowance, the pile all one way. Buy some extra for the head and mistakes.");
     for (gi, g) in b.garments.iter().enumerate() {

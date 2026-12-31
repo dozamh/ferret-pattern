@@ -64,7 +64,7 @@ impl Turntable {
             let half = (fov * 0.5).tan();
             let dist = ((high * self.pitch.cos() + wide * self.pitch.sin().abs()) / half).max(wide / half * size.y / size.x) * 1.06 + wide * 0.7;
             let mesh = colored(parts, hot);
-            let cam = Camera { yaw: self.yaw, pitch: self.pitch, dist: dist / self.zoom, target: mid, fov };
+            let cam = Camera { yaw: self.yaw, pitch: self.pitch, dist: dist / self.zoom, target: mid, fov, clip: crate::render::FAR, close: crate::render::FAR };
             let img = render::render(w, h, if moving { 1 } else { 2 }, &cam, &Scene { meshes: vec![DrawMesh { mesh: &mesh, cloth: false, shininess: 0.05, cover: SOLID, behind: 0.0 }], lines: vec![], strands: &[], back: render::VIEW });
             match &mut self.tex {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),

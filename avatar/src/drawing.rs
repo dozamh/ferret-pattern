@@ -60,6 +60,19 @@ impl<'a> Plan<'a> {
     pub fn cloth(b: &'a Built) -> Option<Plan<'a>> {
         let own = b.garments.iter().zip(&b.flats).map(|(g, f)| Assembly::new(g, f, 0.0)).collect();
         let mut how: Vec<String> = CLOTH.iter().map(|t| t.to_string()).collect();
+        let marks = |cut: bool| b.garments.iter().any(|g| g.marks.iter().any(|m| m.cut == cut));
+        if marks(false) {
+            how.push("Dotted lines show where a pad or a claw is sewn on. Its own piece has the same name.".into());
+        }
+        if b.hard.iter().any(|s| s.name.contains(" claw")) {
+            how.push("Printed claws go through the fur from the inside: cut a hole along the dotted line. The fur lies in the groove, and is sewn to the plate below through its holes.".into());
+        }
+        if marks(true) {
+            how.push("A solid line inside a piece is an opening: cut it open, nothing is taken away. Sew fur and lining together around it.".into());
+        }
+        if b.garments.iter().any(|g| g.fabrics.iter().any(|f| f.sheet > 0.0)) {
+            how.push("Soles and pads from sheet foam have no seam allowance: cut them along the solid line and glue them on.".into());
+        }
         if b.st.top.style.is_suit() && b.st.suit.reduction > 0.0 {
             how.push(format!("Stretch fabric: cut every piece {:.0} % smaller across the stretch.", b.st.suit.reduction));
         }
@@ -97,6 +110,9 @@ const CLOTH: [&str; 3] = [
     "Edges with the same letter belong together, mark on mark: A1 on A1, A2 on A2, and so on. A wedge that goes into a piece is a dart.",
     "You see the pieces from outside. The arrow shows the way the pile lies, or down the body on fabric without a pile.",
 ];
+
+/// Color of the lines for what is sewn on top.
+const PLACE: [u8; 3] = [0xc2, 0x18, 0x5b];
 
 /// One thing on a piece. Places are points of the flat piece (cm); what is written there keeps
 /// its distance on the page (mm), however the piece is turned.
@@ -138,6 +154,25 @@ pub fn ink(plan: &Plan, l: &Laid, lay: &Lay, small: bool) -> Vec<Ink> {
         };
         out.push(Ink::Arrow { at: mid, way, down: -size * if tight { 2.0 } else { 2.45 }, half: size * if tight { 0.85 } else { 1.15 }, text: word, size: less });
     }
+    // where pads and claws are sewn on
+    for m in g.marks.iter().filter(|m| m.panel == l.panel && m.idx.len() > 1) {
+        let at: Vec<P2> = m.idx.iter().map(|&i| f.uv[i]).collect();
+        let k = 1.0 / at.len() as f64;
+        let mid = at.iter().fold([0.0; 2], |s, q| [s[0] + q[0] * k, s[1] + q[1] * k]);
+        let wide = at.iter().map(|q| (q[0] - mid[0]).abs()).fold(0.0, f64::max) * 20.0;
+        let name = m.name.trim_start_matches("Foot foam ").trim_start_matches("Paw lining ").trim_start_matches("Paw ").trim_end_matches(" L").trim_end_matches(" R");
+        if m.cut {
+            out.push(Ink::Line { class: "cut", color: BLACK, at, closed: false });
+            if !small {
+                out.push(Ink::Text { class: "", color: BLACK, at: mid, down: 4.0, size: (wide * 1.6 / (name.len() + 5) as f64).clamp(2.4, 4.0), text: format!("cut: {name}") });
+            }
+            continue;
+        }
+        out.push(Ink::Line { class: "place", color: PLACE, at, closed: false });
+        if !small && !m.under.is_empty() {
+            out.push(Ink::Text { class: "", color: PLACE, at: mid, down: 1.0, size: (wide * 1.6 / name.len() as f64).clamp(2.6, 5.0), text: name.into() });
+        }
+    }
     for j in work.joins.iter().filter(|j| j.panels.contains(&l.panel)) {
         for (e, big) in j.big.iter().enumerate().filter(|(e, _)| j.panels[*e] == l.panel) {
             let color = j.color;
@@ -158,7 +193,7 @@ pub fn ink(plan: &Plan, l: &Laid, lay: &Lay, small: bool) -> Vec<Ink> {
         }
     }
     if !small {
-        out.extend(work.open.iter().filter(|o| o.panel == l.panel).map(|o| Ink::Text { class: "", color: [0x66; 3], at: if tight { [o.at[0] + o.inward[0] * 0.6, o.at[1] + o.inward[1] * 0.6] } else { o.text }, down: 2.0, size: if tight { 3.6 } else { 5.5 }, text: "open edge".into() }));
+        out.extend(work.open.iter().filter(|o| o.panel == l.panel).map(|o| Ink::Text { class: "", color: [0x66; 3], at: if tight { [o.at[0] + o.inward[0] * 0.6, o.at[1] + o.inward[1] * 0.6] } else { o.text }, down: 2.0, size: if tight { 3.6 } else { 5.5 }, text: if crate::paws::is_foam_toe(&panel.name) { "to the shoe" } else { "open edge" }.into() }));
     }
     out
 }
@@ -209,7 +244,7 @@ fn pieces(plan: &Plan, small: bool) -> (String, f32) {
     (s, top)
 }
 
-const STYLE: &str = "path{fill:none;stroke-linejoin:round} .cut{stroke:#000;stroke-width:.6} .sew{stroke:#555;stroke-width:.4;stroke-dasharray:4 2.5} .mark{stroke-width:.7} text{font-family:sans-serif;text-anchor:middle} .name,.no,.in{font-weight:bold} .in{fill:#fff}";
+const STYLE: &str = "path{fill:none;stroke-linejoin:round} .cut{stroke:#000;stroke-width:.6} .sew{stroke:#555;stroke-width:.4;stroke-dasharray:4 2.5} .mark{stroke-width:.7} .place{stroke:#c2185b;stroke-width:.45;stroke-dasharray:1.2 1.4} text{font-family:sans-serif;text-anchor:middle} .name,.no,.in{font-weight:bold} .in{fill:#fff}";
 
 /// The pieces in true size, as an SVG file.
 pub fn drawing(plan: &Plan) -> String {
@@ -247,7 +282,7 @@ fn picture(b: &Built, yaw: f32) -> Result<String, String> {
     let (p, g) = (&b.padding.foam, &b.padding.foam.garments[0]);
     let all = || g.panels.iter().flat_map(|q| &q.p);
     let (lo, hi) = all().fold((v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN)), |(l, h), p| (v3(l.x.min(p.x), l.y.min(p.y), l.z.min(p.z)), v3(h.x.max(p.x), h.y.max(p.y), h.z.max(p.z))));
-    let mut cam = Camera { yaw, pitch: 0.06, dist: 60.0, target: (lo + hi) * 0.5, fov: 0.5 };
+    let mut cam = Camera { yaw, pitch: 0.06, dist: 60.0, target: (lo + hi) * 0.5, fov: 0.5, clip: crate::render::FAR, close: crate::render::FAR };
     let size = (W as f32, H as f32);
     let fits = |cam: &Camera| all().all(|q| cam.on_screen(*q, size).is_some_and(|s| s.0 > 24.0 && s.1 > 24.0 && s.0 < size.0 - 24.0 && s.1 < size.1 - 24.0));
     while !fits(&cam) && cam.dist < 3000.0 {

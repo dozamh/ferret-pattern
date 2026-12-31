@@ -192,8 +192,10 @@ fn draw(pg: &mut Page, plan: &Plan, (l, lay, place): (&Laid, &Lay, Place), to: i
                     "mark" => 0.5,
                     _ => 0.45,
                 });
-                if class == "sew" {
-                    pg.dash(3.0, 1.8);
+                match class {
+                    "sew" => pg.dash(3.0, 1.8),
+                    "place" => pg.dash(0.9, 1.1),
+                    _ => {}
                 }
                 pg.polyline(&pts, closed);
                 pg.solid();
