@@ -1,0 +1,23 @@
+FERRET FIT
+
+Make your character: type the measurements, pick a fursuit or clothes, and
+choose the tail, the paws, the padding and the colors. Nothing is installed.
+
+1. Right click the zip and choose "Extract All...". Then open Ferret Fit.exe.
+   The program is not signed, so Windows may show "Windows protected your PC"
+   the first time. Choose "More info", then "Run anyway".
+2. Type your name and your measurements on the left. Point at a row to see
+   on the avatar where the tape goes.
+3. Pick what to wear on the Outfit tab on the right, and the colors on the
+   Colors tab. Tail and paws get tabs of their own when they are ticked.
+4. Open the Export tab, press "Save the design...", and send the file it makes
+   (it ends in .avatar) to the person who makes your suit.
+
+Did they send you an .avatar file to start from? Drop it on the window.
+
+The .avatar file holds your name and measurements. Send it only to people who
+may have them. The program itself sends nothing anywhere and keeps nothing on
+this computer except the files you save.
+
+It needs 64-bit Windows 10 or 11. It is free and open source (MIT License):
+https://github.com/dozamh/ferret-pattern

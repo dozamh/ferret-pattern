@@ -134,6 +134,8 @@ pub struct FitApp {
     pub return_to: Option<PathBuf>,
     /// the way to Ferret Pattern, once there is one
     pub link: Option<Link>,
+    /// Ferret Pattern is not on this computer: what is made here goes to the maker as a file
+    pub alone: bool,
     /// as it was sent last
     sent: Option<State>,
     auto_send: bool,
@@ -192,6 +194,8 @@ impl FitApp {
             render_key: String::new(),
             shot: args.screenshot.map(|p| Shot { path: p, frames: 0, requested: false, done: Arc::new(AtomicBool::new(false)) }),
             return_to: args.return_to,
+            // (the tests say it themselves: what is built on this computer does not matter to them)
+            alone: !cfg!(test) && args.ferret.is_none() && link::pattern_app().is_none(),
             link: args.ferret.map(|(dir, pid)| Link::from_opener(dir, pid)),
             sent: None,
             auto_send: args.auto_send,
@@ -240,6 +244,12 @@ impl FitApp {
         }
         if let Some(ty) = args.ty {
             app.cam.target.y = ty;
+        }
+        if app.alone {
+            app.status = "Type the measurements and pick an outfit. When it is ready, save the design on the Export tab and send that file.".into();
+        }
+        if let Some(p) = args.file {
+            app.open(&p);
         }
         if app.from_pattern() {
             app.export_opt = ExportOptions::only_send();
@@ -341,6 +351,8 @@ impl FitApp {
                 self.export_opt = setup.export.unwrap_or(self.export_opt.clone());
                 if self.from_pattern() {
                     send.into_iter().for_each(|(i, on)| self.export_opt.set(i, on));
+                } else if self.alone {
+                    send.into_iter().for_each(|(i, _)| self.export_opt.set(i, false));
                 }
                 self.saved = self.st.clone();
                 self.file = Some(p.to_path_buf());
@@ -438,7 +450,7 @@ impl FitApp {
         let _ = std::fs::remove_file(&p);
         if self.file.take_if(|f| *f == p).is_some() {
             self.tab = Tab::Outfit;
-            self.status = format!("This is the outfit from Ferret Pattern. Change it, then send it again from the Export tab.{}", if before.0 && before.1 != self.st { " Ctrl+Z brings back what was here." } else { "" });
+            self.status = format!("Opened from Ferret Pattern. Change what you like, then send it from the Export tab.{}", if before.0 && before.1 != self.st { " Ctrl+Z brings back what was here." } else { "" });
         }
     }
 

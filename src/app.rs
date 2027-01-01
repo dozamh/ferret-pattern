@@ -1752,10 +1752,11 @@ impl App {
 
     fn open_any(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Projects and models", &["fpat", "pfold", "obj", "fbx", "stl", "json"])
+            .add_filter("Projects and models", &["fpat", "pfold", "obj", "fbx", "stl", "json", "avatar"])
             .add_filter("Ferret Pattern project", &["fpat", "pfold"])
             .add_filter("Models (OBJ, FBX, STL)", &["obj", "fbx", "stl"])
             .add_filter("Ferret Capture pieces", &["json"])
+            .add_filter("Ferret Fit design", &["avatar"])
             .pick_file()
         else {
             return;
@@ -1768,6 +1769,9 @@ impl App {
     fn open_path(&mut self, path: &std::path::Path) {
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
             self.open_now(path);
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("avatar")) {
+            // (it opens in Ferret Fit, so nothing here is replaced)
+            self.open_design(path);
         } else {
             self.leave_for(After::Open(path.to_path_buf()));
         }

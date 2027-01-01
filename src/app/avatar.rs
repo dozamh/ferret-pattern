@@ -159,18 +159,35 @@ impl App {
             ui.close();
             self.open_avatar(None);
         }
+        if ui.button("Open a design…").on_hover_text("A design (.avatar) that a client made in Ferret Fit and sent you. It opens there, and you send the garment here from it").clicked() {
+            ui.close();
+            if let Some(p) = rfd::FileDialog::new().add_filter("Ferret Fit design", &["avatar"]).pick_file() {
+                self.open_design(&p);
+            }
+        }
         if let Some(f) = self.fit.clone() {
             if ui.button(format!("Change {}…", whose(&f))).on_hover_text("Opens it again in Ferret Fit. Send it from there when it is changed: your work on it here is kept").clicked() {
                 ui.close();
-                self.open_avatar(Some(f));
+                self.open_avatar(Some(f.doc.clone()));
             }
         }
         ui.label(egui::RichText::new("The garment and its filling come in 3D and as cut\npieces, one fabric for each fur").small().weak());
     }
 
-    /// Open the Ferret Fit window or bring it to the front, with a garment to change.
-    pub(super) fn open_avatar(&mut self, change: Option<Arc<Fit>>) {
-        let doc = change.map(|f| f.doc.clone()).filter(|d| !d.is_empty());
+    /// Open a file that was saved in Ferret Fit, there.
+    pub(super) fn open_design(&mut self, p: &std::path::Path) {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        match std::fs::read_to_string(p) {
+            Ok(t) if t.contains("\"ferret-avatar-") => self.open_avatar(Some(t)),
+            Ok(_) => self.message = format!("{name} is not a design from Ferret Fit"),
+            Err(e) => self.message = format!("Could not open {name}: {e}"),
+        }
+    }
+
+    /// Open the Ferret Fit window or bring it to the front, with a garment to change: `doc` is a
+    /// project of Ferret Fit.
+    pub(super) fn open_avatar(&mut self, doc: Option<String>) {
+        let doc = doc.filter(|d| !d.is_empty());
         if let Some(l) = self.avatar.as_mut().and_then(|l| l.running().then_some(l)) {
             // (when it is what that window had last, the changes made there since stay)
             let fresh = doc.filter(|d| *d != self.avatar_doc);

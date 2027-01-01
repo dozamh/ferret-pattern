@@ -2449,6 +2449,45 @@ fn sends_garment_and_filling_with_names_that_stay() {
     assert!(get("garment").contains("\nsentparts 1 0\n") && get("filling").contains("\nsentparts 0 1\n"));
 }
 
+/// A client has only this program: the design goes to the maker as a file.
+#[test]
+fn window_saves_a_design_for_the_maker() {
+    let p = std::env::temp_dir().join(format!("design-{}.avatar", std::process::id()));
+    // the maker may have ticked what only works there
+    let mut maker = suited(Measurements::sized(BodyBase::Male, 3), TopStyle::Fursuit);
+    maker.m.client = "Kit".into();
+    std::fs::write(&p, maker.to_text(&Setup { export: Some(ExportOptions::only_send()), ..Default::default() })).unwrap();
+    for size in [[1500.0, 940.0], [960.0, 600.0]] {
+        let mut h = Hand::new(size, Args { top: Some("fursuit".into()), ..Default::default() });
+        h.app.alone = true;
+        tab_texts_fit(&mut h, "Export", "alone");
+        h.find("Send the design");
+        h.find("Save the design…");
+        h.find("Type your name at the top left first, so that they know whose it is.");
+        assert!(!h.texts().iter().any(|t| t.0.contains("Ferret Pattern…") || t.0 == "Send to Ferret Pattern"));
+        // a start that came from the maker, and back again
+        h.app.open(&p);
+        h.settle();
+        h.frames(3);
+        assert!(h.app.st == maker && !h.app.export_opt.has(Item::SendGarment) && !h.app.export_opt.has(Item::SendFilling));
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        h.find(&format!("{name} is ready to send."));
+        h.app.st.furs.get_mut(MAIN).unwrap().color = [0.1, 0.5, 0.9];
+        h.frames(3);
+        h.find(&format!("{name} does not have your last changes yet."));
+        h.click("Save the design again");
+        h.frames(3);
+        h.find(&format!("{name} is ready to send."));
+        tab_texts_fit(&mut h, "Export", "alone, saved");
+        assert!(matches!(State::load(&p), Ok(Opened::Project(s, _)) if *s == h.app.st));
+        std::fs::write(&p, maker.to_text(&Setup { export: Some(ExportOptions::only_send()), ..Default::default() })).unwrap();
+    }
+    // dropped on the program, or opened with it
+    let h = Hand::new([1500.0, 940.0], Args { file: Some(p.clone()), ..Default::default() });
+    assert!(h.app.st == maker && h.app.file == Some(p.clone()) && !h.app.has_changes());
+    std::fs::remove_file(&p).unwrap();
+}
+
 #[test]
 fn window_sends_to_ferret_pattern_and_goes_on() {
     let dir = std::env::temp_dir().join(format!("fit-link-{}", std::process::id()));

@@ -33,7 +33,7 @@ mod tests;
 mod theme;
 
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 256 x 256 points, RGBA.
 pub const LOGO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon_256.rgba"));
@@ -42,6 +42,8 @@ pub const LOGO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon_256.rgba"
 pub struct Args {
     pub screenshot: Option<PathBuf>,
     pub client: Option<PathBuf>,
+    /// a project given without a word before it: dropped on the program, or "Open with"
+    pub file: Option<PathBuf>,
     pub top: Option<String>,
     pub bottom: Option<String>,
     pub return_to: Option<PathBuf>,
@@ -123,6 +125,7 @@ fn parse_args() -> Args {
             "--help" | "-h" => {
                 println!(
                     "Ferret Fit: a client's body from measurements, with clothes and fursuits fitted on it\n\n\
+                     <file.avatar>            open this project\n\
                      --client <file>          open a project (.avatar) or a client's measurements (.json)\n\
                      --top <none|fursuit|spandex|tshirt|longsleeve|tank|dress>\n\
                      --bottom <none|trousers|shorts|skirt>\n\
@@ -162,6 +165,7 @@ fn parse_args() -> Args {
                 );
                 std::process::exit(0);
             }
+            _ if !k.starts_with('-') && Path::new(&k).is_file() => a.file = Some(PathBuf::from(k)),
             _ => {}
         }
     }

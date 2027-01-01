@@ -213,3 +213,27 @@ fn allow_front(pid: u32) {
 }
 #[cfg(not(windows))]
 fn allow_front(_: u32) {}
+
+/// Open the folder of a file, with the file picked in it where that is possible.
+pub fn show_file(p: &Path) {
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("explorer");
+        c.raw_arg(format!("/select,\"{}\"", p.display()));
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut c = {
+        let mut c = Command::new("open");
+        c.arg("-R").arg(p);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut c = {
+        let mut c = Command::new("xdg-open");
+        c.arg(p.parent().unwrap_or(p));
+        c
+    };
+    let _ = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}

@@ -1,5 +1,5 @@
 # Builds the ready-to-run Windows download. Push a version tag (v0.1.0) and it appears under
-# Releases with all three programs in one zip.
+# Releases with all three programs in one zip, and Ferret Fit alone in another, for clients.
 name: Windows download
 on:
   push:
@@ -37,15 +37,22 @@ jobs:
           cp target/release/ferret-pattern.exe LICENSE capture/THIRD-PARTY.txt "$out/"
           cp target/avatar-build/release/ferret_fit.exe "$out/Ferret Fit/"
           cp -r "capture/Ferret Capture" "$out/"
+          alone="dist/Ferret Fit"
+          mkdir -p "$alone"
+          cp target/avatar-build/release/ferret_fit.exe "$alone/Ferret Fit.exe"
+          cp "avatar/portable/Read me.txt" "$alone/"
+          cp LICENSE "$alone/License.txt"
       - name: Try the programs
         run: |
           cd "dist/Ferret Pattern"
           "./Ferret Capture/FerretCapture.exe" --self-test
           "./Ferret Fit/ferret_fit.exe" --top fursuit --export "$RUNNER_TEMP/suit.obj"
           test -s "$RUNNER_TEMP/suit.obj"
+          "../Ferret Fit/Ferret Fit.exe" --top fursuit --export "$RUNNER_TEMP/alone.obj"
+          test -s "$RUNNER_TEMP/alone.obj"
       - name: Zip and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd dist && 7z a -mx=9 Ferret-Pattern-Windows.zip "Ferret Pattern")
-          gh release create "$GITHUB_REF_NAME" dist/Ferret-Pattern-Windows.zip --title "Ferret Pattern $GITHUB_REF_NAME" --notes-file docs/release-notes.md
+          (cd dist && 7z a -mx=9 Ferret-Pattern-Windows.zip "Ferret Pattern" && 7z a -mx=9 Ferret-Fit-Portable-Windows.zip "Ferret Fit")
+          gh release create "$GITHUB_REF_NAME" dist/Ferret-Pattern-Windows.zip dist/Ferret-Fit-Portable-Windows.zip --title "Ferret Pattern $GITHUB_REF_NAME" --notes-file docs/release-notes.md

@@ -7,6 +7,7 @@ Everything is in centimetres; Y is up, +Z is the front, the left side is +X.
     cargo run -- --help       # everything that works without clicking
     cargo test                # about a minute; all checks
     ./build.ps1               # the program for Ferret Pattern, in "Ferret Fit"
+    ./portable.ps1            # a zip with the program alone, for a client, in ../target/portable
 
 The avatar has nothing on when the program opens. Pick a top or a bottom on the tab "Outfit" and a tail
 on the tab "Tail"; the measurements are in groups on the left that open with a click.
@@ -27,6 +28,14 @@ on the tab "Tail"; the measurements are in groups on the left that open with a c
 - **Send to Ferret Pattern:** the first box on the Export tab. Garment and filling go straight into the
   Ferret Pattern window, in 3D and as cut pieces, each fur of the palette as one fabric. The avatar's body
   stays here. Send it again after a change: the work done there is kept (see below).
+
+## Alone, for a client
+
+Ferret Fit is one file and needs nothing else. Where there is no Ferret Pattern, the Export tab starts
+with "Send the design" instead of "Send to Ferret Pattern": it saves the `.avatar` file, shows it in its
+folder, and says when it lacks the last changes. The maker opens that file with Avatar > Open a design in
+Ferret Pattern, or drops it on either window. An `.avatar` file that the maker sends works the same way, as
+a start for the client. `portable/Read me.txt` is the guide that goes with the program.
 
 ## Spandex and fursuits
 

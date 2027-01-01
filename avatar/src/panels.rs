@@ -4,6 +4,7 @@
 use crate::app::{FitApp, Near, Tab, default_cam};
 use crate::export::{self, Group, Item, Units};
 use crate::fmt_name;
+use crate::link;
 use crate::garment::*;
 use crate::measure::{BodyBase, FIELDS, Measurements, SIZES};
 use crate::palette::{InUse, Palette, Pick};
@@ -1140,6 +1141,9 @@ impl FitApp {
 
     /// A list of everything there is to export, with a box to tick for each.
     fn tab_export(&mut self, ui: &mut egui::Ui) {
+        if self.alone {
+            self.design_box(ui);
+        }
         let b = &self.built;
         let pads = b.padding.solids.iter().any(|c| c.is_pad());
         let make = b.st.suit.filling.make;
@@ -1171,6 +1175,8 @@ impl FitApp {
                         tick_list(ui, &mut self.export_opt, &items);
                     }
                 });
+            } else if g == Group::Pattern && self.alone {
+                // (there is no Ferret Pattern to send it to: see `design_box`)
             } else if g == Group::Pattern && items.is_empty() {
                 group(ui, &title, |ui| note(ui, "Nothing to send yet: the avatar has nothing on. Pick a top, a bottom, a tail or paws first."));
             } else if !items.is_empty() {
@@ -1189,6 +1195,31 @@ impl FitApp {
             row(ui, "Garment mesh", "", |ui| {
                 pills(ui, &mut o.separate_panels, &[(false, "Joined", "Pieces share their points at the seams, and the seams are marked"), (true, "Separate pieces", "Every piece has its own edge points")])
             });
+        });
+    }
+
+    /// Without Ferret Pattern the design goes to the maker as a file.
+    fn design_box(&mut self, ui: &mut egui::Ui) {
+        let (there, changed) = (self.file.is_some(), self.has_changes());
+        group(ui, "Send the design", |ui| {
+            note(ui, "Saves everything you set here in one small file: name, measurements, outfit, sizes and colors. Send that file to the person who makes the suit.");
+            if ["", Measurements::default().client.as_str()].contains(&self.st.m.client.trim()) {
+                note(ui, "Type your name at the top left first, so that they know whose it is.");
+            }
+            ui.horizontal(|ui| {
+                let text = if there { "Save the design again" } else { "Save the design…" };
+                if ui.add_enabled(!there || changed, egui::Button::new(RichText::new(text).strong()).min_size(Vec2::new(150.0, 26.0)).fill(theme::BLUE)).clicked() {
+                    self.save(false);
+                }
+                if let Some(f) = &self.file {
+                    if ui.add(egui::Button::new("Show the file").min_size(Vec2::new(0.0, 26.0))).on_hover_text(f.display().to_string()).clicked() {
+                        link::show_file(f);
+                    }
+                }
+            });
+            if let Some(name) = self.file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().to_string()) {
+                note(ui, if self.has_changes() { format!("{name} does not have your last changes yet.") } else { format!("{name} is ready to send.") });
+            }
         });
     }
 

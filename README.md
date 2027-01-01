@@ -30,6 +30,14 @@ button, and comes back for changes without losing the work you did there.
 
 The programs are not signed, so Windows may show "Windows protected your PC" the first time.
 
+### Only the avatar maker, for your clients
+
+**[Download Ferret Fit alone](https://github.com/dozamh/ferret-pattern/releases/latest/download/Ferret-Fit-Portable-Windows.zip)** (64-bit Windows, one program that runs from any folder)
+
+Send it to a client. They type their measurements, design their character, and press
+**Save the design…** on the Export tab. That gives one `.avatar` file, which they send to you. Open it
+with **Avatar ▸ Open a design…** in Ferret Pattern, or drop it on the window.
+
 ## Avatar maker
 
 ![Ferret Fit: a fursuit with paws, tail and padding fitted on an avatar made from measurements](docs/ferret-fit.png)
@@ -283,11 +291,12 @@ The two other windows are programs of their own, in [avatar](avatar) and [captur
 
 ```powershell
 avatar/build.ps1
+avatar/portable.ps1      # the zip for clients, in target/portable
 python -m pip install -r capture/requirements.txt
 capture/build.ps1
 ```
 
-Pushing a version tag such as `v0.2.0` builds the download on GitHub.
+Pushing a version tag such as `v0.3.0` builds the downloads on GitHub.
 
 ## Tests
 

@@ -1,6 +1,6 @@
 [package]
 name = "ferret-pattern"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Ferret Pattern: unfold 3D models into true-size sewing patterns for fabric"
 license = "MIT"

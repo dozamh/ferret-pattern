@@ -725,3 +725,19 @@ fn real_outfits_from_before_the_palette() {
         }
     }
 }
+
+/// A design that a client sent opens in Ferret Fit; nothing here is replaced or asked about.
+#[test]
+fn only_a_design_opens_in_ferret_fit() {
+    let dir = std::env::temp_dir();
+    let (wrong, gone) = (dir.join(format!("not-a-design-{}.avatar", std::process::id())), dir.join("no-such-design.avatar"));
+    std::fs::write(&wrong, "{\"client\": \"Kit\"}").unwrap();
+    let mut a = app();
+    let pieces = a.islands.len();
+    a.open_path(&wrong);
+    assert!(a.message.ends_with("is not a design from Ferret Fit") && a.avatar.is_none(), "{}", a.message);
+    a.open_path(&gone);
+    assert!(a.message.starts_with("Could not open no-such-design.avatar") && a.avatar.is_none(), "{}", a.message);
+    assert!(a.islands.len() == pieces && a.fit.is_none());
+    std::fs::remove_file(&wrong).unwrap();
+}
