@@ -16,7 +16,7 @@ on the tab "Tail"; the measurements are in groups on the left that open with a c
 - **Menus:** File (Open, Save, Export avatar mesh), Edit (Undo, Redo), View (Front, Side, Back, Reset view; the keys 1, 3
   and 9 do the same), and Visibility with a box to tick for each thing that can be shown: avatar, padding,
   garment, seams, fur, see-through, pieces, tape lines.
-- **Tabs on the right:** Outfit (what is worn and how it fits), Colors (colors and markings, a box for each
+- **Tabs on the right:** Outfit (what is worn and how it fits), Colors (the fur palette, and a box for each
   part of the body), Padding, Tail, Filling (how the padding is made, with a preview), Check (girths,
   fabric needed, seams) and Export.
 - **Save** keeps everything in one `.avatar` file: measurements, pose, outfit, colors, padding, tail,
@@ -25,7 +25,7 @@ on the tab "Tail"; the measurements are in groups on the left that open with a c
   writes anything.
 
 - **Send to Ferret Pattern:** the first box on the Export tab. Garment and filling go straight into the
-  Ferret Pattern window, in 3D and as cut pieces, each color as a fabric of its own. The avatar's body
+  Ferret Pattern window, in 3D and as cut pieces, each fur of the palette as one fabric. The avatar's body
   stays here. Send it again after a change: the work done there is kept (see below).
 
 ## Spandex and fursuits
@@ -37,8 +37,9 @@ on the tab "Tail"; the measurements are in groups on the left that open with a c
 - **Padding:** ten pads, each with its own switch and thickness. All are off at first. The chest is
   masculine, feminine or rounded. No pad gets thicker than still looks like a body (`Pads::FIELDS`,
   `MOST_MUSCLE` in `suit.rs`).
-- **Colors:** arms and legs have markings of their own. When both have the same color they are cut from
-  one fabric.
+- **Colors:** all furs and cloths are in one palette (`palette.rs`). Each part only says which of them it
+  is cut from: none picked means the usual one, which `parts` lists for every part. Furs that look the
+  same are one fabric. Everyday clothes, canvas and foam are not in it.
 - **Legs:** drawn like a cartoon animal's (`legs.rs`): the thigh is one long teardrop from the waist to
   below the knee, and the calf runs from the bend of the knee into the foot. Knee and shin of the client
   disappear under them. Padded legs are always digitigrade, with one switch for both; thigh and calf

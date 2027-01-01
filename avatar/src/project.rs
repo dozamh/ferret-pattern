@@ -15,7 +15,8 @@ use crate::geom::*;
 use crate::marks::Assembly;
 use crate::measure::{BodyBase, Measurements, SIZES};
 use crate::nest::{self, Effort, Pose, Shape, Turns};
-use crate::paws::{self, CALF_MOST, CLAW_LONG, Claws, FeetPaws, FootColors, StyleShape, FootStyle, HandColors, HandPaws, HandStyle, PawParams, Sole, Worn};
+use crate::palette::{Palette, Pick};
+use crate::paws::{self, CALF_MOST, CLAW_LONG, Claws, FootColors, StyleShape, FootStyle, HandColors, HandStyle, PawParams, Sole, Worn};
 use crate::render::Strand;
 use crate::suit::{Boots, Chest, Closure, Cover, Form, HOCK_HIGH, HOCK_OUT, Make, PadGroup, Pads, PadsOn, SuitParams, build_suit};
 use crate::tail::{self, TailParams, TailStyle, build_belt_tail};
@@ -39,6 +40,7 @@ pub struct State {
     pub suit: SuitParams,
     pub tail: TailParams,
     pub paws: PawParams,
+    pub furs: Palette,
     #[serde(deserialize_with = "or_nothing", skip_serializing_if = "Kept::is_empty")]
     pub kept: Kept,
 }
@@ -53,9 +55,6 @@ pub struct Kept {
     bottoms: Vec<BottomParams>,
     /// The one that was worn last is the last one.
     tails: Vec<TailParams>,
-    /// Hand paws and feet paws keep everything themselves; whether they were on before.
-    hands: bool,
-    feet: bool,
     shapes: Vec<StyleShape>,
     /// Which pads of the legs were on, thighs and calves, when not both.
     legs: Option<(bool, bool)>,
@@ -86,7 +85,7 @@ fn stow<T>(to: &mut Vec<T>, it: T, fits: impl Fn(&T) -> bool) {
 /// The bare avatar.
 impl Default for State {
     fn default() -> Self {
-        State { m: Measurements::female(), top: TopParams::preset(TopStyle::None), bottom: BottomParams::preset(BottomStyle::None), suit: SuitParams::default(), tail: TailParams::default(), paws: PawParams::default(), kept: Kept::default() }
+        State { m: Measurements::female(), top: TopParams::preset(TopStyle::None), bottom: BottomParams::preset(BottomStyle::None), suit: SuitParams::default(), tail: TailParams::default(), paws: PawParams::default(), furs: Palette::default(), kept: Kept::default() }
     }
 }
 
@@ -188,7 +187,7 @@ impl State {
         st.suit.padded |= st.suit.on != PadsOn::default();
         for (list, hand) in [(&a.hands, true), (&a.feet, false)] {
             let Some(list) = list else { continue };
-            if hand { st.put_on_hands(true) } else { st.put_on_feet(true) }
+            if hand { st.paws.hands.on = true } else { st.paws.feet.on = true }
             for w in list.split(',').map(str::trim) {
                 if !hand && w == "calf" {
                     st.fill_calf(true, 60.0);
@@ -203,6 +202,7 @@ impl State {
                     let cm = v.trim().parse::<f32>().unwrap_or(0.0).max(0.0);
                     let rgb = u32::from_str_radix(v.trim(), 16).unwrap_or(0xffffff);
                     let rgb = [rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255].map(|c| c as f32 / 255.0);
+                    let mut fur = || Pick(Some(st.furs.add(rgb, 3.0)));
                     match (k.trim(), hand) {
                         ("claw", true) => h.claw_len = cm.clamp(*CLAW_LONG.start(), *CLAW_LONG.end()),
                         ("claw", false) => f.claw_len = cm.clamp(*CLAW_LONG.start(), *CLAW_LONG.end()),
@@ -210,8 +210,8 @@ impl State {
                         ("pointed", false) => f.claw_tip = (cm / 100.0).min(1.0),
                         ("filling", true) => (h.stuff, h.back) = (cm.min(3.0), (cm * 0.7).min(2.6)),
                         ("longer", true) => h.longer = cm.min(4.0),
-                        ("right", true) => h.right = Some(HandColors { fur: rgb, ..h.colors() }),
-                        ("right", false) => f.right = Some(FootColors { fur: rgb, ..f.colors() }),
+                        ("right", true) => h.right = Some(HandColors { fur: fur(), ..Default::default() }),
+                        ("right", false) => f.right = Some(FootColors { fur: fur(), ..f.colors() }),
                         _ => eprintln!("There is no \"{k}\" for {} paws.", if hand { "hand" } else { "feet" }),
                     }
                     continue;
@@ -258,7 +258,6 @@ impl State {
         }
         let before = take(&mut self.kept.suits, |k| k.0 == s).map(|k| k.1);
         let new = before.is_none();
-        let had = self.suit.color;
         // how the filling is made is one choice for everything
         self.suit = SuitParams { filling: self.suit.filling, ..before.unwrap_or_else(|| SuitParams { chest: Chest::usual(self.m.base), padded: false, ..SuitParams::preset(s) }) };
         let mut said = Vec::new();
@@ -267,10 +266,6 @@ impl State {
                 self.put_on_tail(true);
                 said.push("added a tail");
             }
-        }
-        // a tail in the color of the suit goes along with it, and one with a color of its own stays
-        if old.is_suit() && self.tail.color == had || new && self.tail.color == TailParams::preset(self.tail.style).color {
-            self.tail.color = self.suit.color;
         }
         if s == TopStyle::Fursuit && new {
             self.tail.belt = false;
@@ -292,7 +287,7 @@ impl State {
         self.bottom = take(&mut self.kept.bottoms, |k| k.style == s).unwrap_or(BottomParams::preset(s));
     }
 
-    /// Another style of tail, or none. The color and how it is worn go over to the next style, and
+    /// Another style of tail, or none. The fur and how it is worn go over to the next style, and
     /// each style keeps its shape. One that was taken off comes back as it was.
     pub fn pick_tail(&mut self, s: TailStyle) {
         let old = self.tail.clone();
@@ -309,14 +304,8 @@ impl State {
         if new || worn {
             self.tail = TailParams { belt: old.belt, empty: old.empty, cap: old.cap, loops: old.loops, belt_width: old.belt_width, ..self.tail.clone() };
         }
-        let suit = self.top.style.is_suit();
         if worn {
             self.tail.color = old.color;
-        } else if new && suit {
-            self.tail.color = self.suit.color;
-        }
-        if new && suit && self.suit.pile == 0.0 {
-            self.tail.pile = 0.0;
         }
     }
 
@@ -324,34 +313,6 @@ impl State {
     pub fn put_on_tail(&mut self, on: bool) {
         let last = self.kept.tails.last().map_or(TailStyle::Wolf, |k| k.style);
         self.pick_tail(if on { last } else { TailStyle::None });
-    }
-
-    /// The main color of the suit is that of its tail too.
-    pub fn color_tail(&mut self) {
-        self.tail.color = self.suit.color;
-        self.kept.tails.iter_mut().for_each(|k| k.color = self.suit.color);
-    }
-
-    /// New paws come in the colours of the suit. Those that were on before stay as they were.
-    pub fn put_on_hands(&mut self, on: bool) {
-        let (s, h, d) = (&self.suit, &mut self.paws.hands, HandPaws::default());
-        let new = !h.on && !self.kept.hands && (h.color, h.cuff_color) == (d.color, d.cuff_color);
-        if on && new && self.top.style.is_suit() {
-            h.cuff_color = s.color;
-            h.color = if s.gloves { s.mark_color } else { s.color };
-        }
-        self.kept.hands = !on && (h.on || self.kept.hands);
-        h.on = on;
-    }
-
-    pub fn put_on_feet(&mut self, on: bool) {
-        let (s, f) = (&self.suit, &mut self.paws.feet);
-        let new = !f.on && !self.kept.feet && f.color == FeetPaws::default().color;
-        if on && new && self.top.style.is_suit() {
-            f.color = if s.socks { s.sock_color } else { s.color };
-        }
-        self.kept.feet = !on && (f.on || self.kept.feet);
-        f.on = on;
     }
 
     /// Digitigrade legs, with the pads on them that were there before.
@@ -478,12 +439,18 @@ impl State {
         let mut v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| format!("not a JSON file ({e})"))?;
         if v.get("project").is_some() {
             old_paws(&mut v["project"]);
+            let colored = v["project"].get("furs").is_none();
             v.pointer_mut("/project/suit").map(update_suit);
             for k in v.pointer_mut("/project/kept/suits").and_then(|k| k.as_array_mut()).into_iter().flatten() {
                 k.get_mut(1).map(update_suit);
             }
+            let old = colored.then(|| v["project"].clone());
             let mut f: File = serde_json::from_value(v).map_err(|e| e.to_string())?;
             f.project.m.sanitize();
+            f.project.furs.mend();
+            if let Some(old) = old {
+                f.project.take_colors(&old);
+            }
             return Ok(Opened::Project(Box::new(f.project), f.setup));
         }
         if v.get("height").is_none() && v.get("bust").is_none() {
@@ -635,6 +602,8 @@ pub struct FitRow {
 pub struct Yardage {
     pub name: String,
     pub color: [f32; 3],
+    /// Its number in the fur palette.
+    pub fur: Option<u32>,
     pub pile: f32,
     /// Thickness of a sheet of foam (cm), or 0.
     pub sheet: f32,
@@ -744,10 +713,14 @@ pub fn lay_all(garments: &[Garment], flats: &[Vec<Option<Flat>>], lay: Option<La
             // two garments may both have a main fabric
             let taken = out.iter().any(|y| y.name == f.name);
             match out.iter_mut().find(|y| y.color == f.color && y.pile == f.pile && y.sheet == f.sheet) {
-                Some(y) => y.pieces.push(piece),
+                Some(y) => {
+                    y.pieces.push(piece);
+                    y.fur = y.fur.or(f.fur);
+                }
                 None => out.push(Yardage {
                     name: if taken { format!("{} {}", g.name, f.name.to_lowercase()) } else { f.name.clone() },
                     color: f.color,
+                    fur: f.fur,
                     pile: f.pile,
                     sheet: f.sheet,
                     pieces: vec![piece],
@@ -1108,6 +1081,8 @@ pub fn build(st: &State, draft: bool, last: Option<&Arc<Person>>) -> Built {
         _ => Arc::new(Person::new(&m, draft)),
     };
     let b = &person.body;
+    // from here on every part knows its fur
+    let (st, asked) = (st.with_furs(), st);
     let suit = st.padded_suit();
     let form = Form::new(b, &if st.top.style.is_suit() { suit.clone() } else { SuitParams::preset(TopStyle::Spandex) });
     let mut garments = Vec::new();
@@ -1126,6 +1101,7 @@ pub fn build(st: &State, draft: bool, last: Option<&Arc<Person>>) -> Built {
         garments.push(build_belt_tail(&form, &st.tail, off));
     }
     let worn = paws::dress(&form, &st, &mut garments, draft);
+    garments.iter_mut().for_each(|g| st.furs.dye(g));
     let core = (st.tail.style != TailStyle::None && !st.tail.empty).then(|| tail::core(&form, &st.tail, st.tail_sewn_in(), if st.tail_sewn_in() { off + 0.25 } else { off }));
     let views: Vec<View> = garments.iter().map(|g| make_view(g, if draft { 25_000 } else { 90_000 })).collect();
     let fit = fit_rows(&st, b, &form, &garments);
@@ -1145,11 +1121,12 @@ pub fn build(st: &State, draft: bool, last: Option<&Arc<Person>>) -> Built {
     let ground = paws::ground(&garments, &worn.hard);
     let mut hard_mesh = Mesh::default();
     for (s, c) in worn.hard.iter().zip(&worn.colors) {
-        hard_mesh.add(&s.mesh.to_mesh(|_| *c));
+        let c = st.furs.color(*c);
+        hard_mesh.add(&s.mesh.to_mesh(|_| c));
     }
     let fingers = worn.hinges.map(|h| Fingers::new(h, &person, &hard_mesh, &garments, &views));
     let (skin, tapes) = (person.mesh.clone(), person.tapes.clone());
-    Built { draft, person: person.clone(), hard: worn.hard, hard_mesh, ground, garments, views, pads_mesh, litres, padding, fit, flats, yardage, warnings, st, skin, tapes, fingers }
+    Built { draft, person: person.clone(), hard: worn.hard, hard_mesh, ground, garments, views, pads_mesh, litres, padding, fit, flats, yardage, warnings, st: asked, skin, tapes, fingers }
 }
 
 fn make_view(g: &Garment, hairs: usize) -> View {
@@ -1287,7 +1264,7 @@ fn warnings(st: &State, b: &Body, form: &Form, fit: &[FitRow]) -> Vec<String> {
     if st.top.style.is_suit() && s.covers.body() && s.closure == Closure::None && s.reduction < 1.0 && neck < m.head {
         w.push(format!("Without a zip the head ({:.0} cm) has to go through the neck ({neck:.0} cm). Add a zip under Seams.", m.head));
     }
-    if st.top.style.is_suit() && st.suit.reduction > 0.5 && st.suit.pile > 0.0 {
+    if st.top.style.is_suit() && st.suit.reduction > 0.5 && st.suit.color.0.and_then(|i| st.furs.get(i)).is_some_and(|f| !f.smooth()) {
         w.push("Fur backing hardly stretches. Set 'Cut smaller' to 0 % for fur.".into());
     }
     w

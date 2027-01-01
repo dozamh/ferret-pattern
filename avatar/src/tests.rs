@@ -12,6 +12,7 @@ use crate::foam::{Solid, build_padding, crossings, litres, touching};
 use crate::garment::*;
 use crate::geom::*;
 use crate::measure::*;
+use crate::palette::{BELLY, MAIN, MARKS, PADS, Pick};
 use crate::paws::FootStyle;
 use crate::pieces::Shown;
 use crate::project::{Cuts, Opened, ROLL, SELVAGE, Setup, Sheet, State, Yardage, build};
@@ -24,6 +25,8 @@ use std::f32::consts::TAU;
 
 #[path = "paw_tests.rs"]
 mod paws;
+#[path = "palette_tests.rs"]
+mod furs;
 
 /// Small repeatable random numbers.
 struct Dice(u32);
@@ -1222,7 +1225,8 @@ fn projects_and_old_client_files_open_again() {
     std::fs::write(&old, r#"{"format":"ferret-avatar-1","project":{"top":{"style":"Fursuit"},"suit":{"mark_color":[0.1,0.2,0.3],"digi":false,"digi_calf":1.5,"hock":0.46,"on":{"thighs":true,"chest":true},"pads":{"thighs":12.0,"chest":15.0}}}}"#).unwrap();
     match State::load(&old).unwrap() {
         Opened::Project(s, _) => {
-            assert_eq!((s.suit.mark_color, s.suit.sock_color, s.suit.digi), ([0.1, 0.2, 0.3], [0.1, 0.2, 0.3], true));
+            assert_eq!((s.suit.mark_color, s.suit.sock_color, s.suit.digi), (Pick(None), Pick(None), true));
+            assert_eq!(s.furs.get(MARKS).unwrap().color, [0.1, 0.2, 0.3]);
             assert!((s.suit.digi_calf - 1.2).abs() < 1e-5 && (s.suit.hock - 0.42).abs() < 1e-5);
             // thicker pads than there are today are only as thick as the limit
             assert_eq!((s.suit.foam().thighs, s.suit.foam().chest), (8.0, 9.0));
@@ -1763,7 +1767,7 @@ fn window_clicks_types_drags_and_undoes() {
     h.click(first.tail.style.label());
     h.click(TailStyle::Raccoon.label());
     let raccoon = h.app.st.clone();
-    assert_eq!((raccoon.tail.style, raccoon.suit.color), (TailStyle::Raccoon, first.suit.color));
+    assert_eq!((raccoon.tail.style, &raccoon.furs), (TailStyle::Raccoon, &first.furs));
     h.click(TailStyle::Raccoon.label());
     h.click("Bunny");
     assert_eq!(h.app.st.tail.style, TailStyle::Bunny);
@@ -1879,7 +1883,7 @@ fn window_clicks_types_drags_and_undoes() {
 
     // arms and legs have colors of their own
     h.click("Colors");
-    for t in ["Body", "Arms", "Legs", "Main color", "Belly width", "Arm markings", "Leg markings"] {
+    for t in ["Fur palette", "Body", "Arms", "Legs", "Main color", "Belly width", "Arm markings", "Leg markings"] {
         h.find(t);
     }
 
@@ -1993,10 +1997,11 @@ fn what_is_taken_off_comes_back_as_it_was() {
         let mut st = suited(Measurements::sized(BodyBase::Female, 2), top);
         st.pick_bottom(BottomStyle::Skirt);
         st.pick_tail(TailStyle::Fox);
-        st.put_on_hands(true);
-        st.put_on_feet(true);
+        (st.paws.hands.on, st.paws.feet.on) = (true, true);
         st.pick_foot(FootStyle::Hooves);
-        st.paws.hands.right = Some(st.paws.hands.colors());
+        st.paws.hands.right = Some(crate::paws::HandColors { fur: Pick(Some(PADS)), ..Default::default() });
+        // (a fur that was picked is changed below too)
+        (st.suit.color, st.suit.sock_color, st.tail.color, st.paws.feet.color) = (Pick(Some(BELLY)), Pick(Some(MAIN)), Pick(Some(MARKS)), Pick(Some(PADS)));
         // everything set by hand
         let on = |mut s: State| {
             (s.paws.hands.on, s.paws.feet.on) = (true, true);
@@ -2015,8 +2020,8 @@ fn what_is_taken_off_comes_back_as_it_was() {
         };
         type Do = fn(&mut State);
         let ways: [(&str, Do, Do); 9] = [
-            ("hands", |s| s.put_on_hands(false), |s| s.put_on_hands(true)),
-            ("feet", |s| s.put_on_feet(false), |s| s.put_on_feet(true)),
+            ("hands", |s| s.paws.hands.on = false, |s| s.paws.hands.on = true),
+            ("feet", |s| s.paws.feet.on = false, |s| s.paws.feet.on = true),
             ("tail", |s| s.put_on_tail(false), |s| s.put_on_tail(true)),
             ("bottom", |s| s.pick_bottom(BottomStyle::None), |s| s.pick_bottom(BottomStyle::Skirt)),
             ("another bottom", |s| s.pick_bottom(BottomStyle::Shorts), |s| s.pick_bottom(BottomStyle::Skirt)),
@@ -2054,13 +2059,7 @@ fn what_is_taken_off_comes_back_as_it_was() {
             assert_eq!(TailParams { belt: st.tail.belt, ..s.tail }, st.tail);
         }
     }
-    // the first time, all of it is in the colors of the suit
     let mut st = suited(Measurements::sized(BodyBase::Female, 2), TopStyle::Fursuit);
-    st.suit.color = [0.1, 0.2, 0.3];
-    st.color_tail();
-    st.put_on_hands(true);
-    st.put_on_feet(true);
-    assert_eq!((st.paws.hands.color, st.paws.hands.cuff_color, st.paws.feet.color, st.tail.color), (st.suit.mark_color, st.suit.color, st.suit.sock_color, st.suit.color));
     // the pads of a leg are the ones that were ticked
     st.set_digi(true);
     assert!(st.suit.on.thighs && st.suit.on.calves);
@@ -2083,8 +2082,8 @@ fn window_puts_things_on_again_as_they_were() {
     h.click("Hand paws");
     h.click("Feet paws");
     let p = &mut h.app.st.paws;
-    (p.hands.color, p.hands.cuff_color, p.hands.stuff, p.hands.claw_len, p.feet.color, p.feet.high) = ([0.9, 0.1, 0.1], [0.1, 0.9, 0.1], 1.3, 5.5, [0.1, 0.1, 0.9], 9.0);
-    (h.app.st.suit.pile, h.app.st.suit.color, h.app.st.tail.length, h.app.st.tail.color) = (5.0, [0.2, 0.3, 0.7], 40.0, [0.7, 0.3, 0.2]);
+    (p.hands.color, p.hands.cuff_color, p.hands.stuff, p.hands.claw_len, p.feet.color, p.feet.high) = (Pick(Some(PADS)), Pick(Some(MARKS)), 1.3, 5.5, Pick(Some(BELLY)), 9.0);
+    (h.app.st.suit.color, h.app.st.tail.length, h.app.st.tail.color) = (Pick(Some(BELLY)), 40.0, Pick(Some(MARKS)));
     h.frames(3);
     let was = h.app.st.clone();
     for name in ["Hand paws", "Feet paws", "Tail"] {
@@ -2103,7 +2102,7 @@ fn window_puts_things_on_again_as_they_were() {
     // the colors of a right paw that has its own
     h.app.on_feet = false;
     h.click_at(main_tab(&h, "Paws"));
-    h.app.st.paws.hands.right = Some(crate::paws::HandColors { fur: [1.0; 3], ..was.paws.hands.colors() });
+    h.app.st.paws.hands.right = Some(crate::paws::HandColors { fur: Pick(Some(BELLY)), ..Default::default() });
     h.frames(2);
     let was = h.app.st.clone();
     let side = main_tab(&h, "Paws") + egui::vec2(0.0, 300.0);
@@ -2218,7 +2217,7 @@ fn window_texts_fit_in_every_tab_and_size() {
                 let mut h = Hand::new(size, Args { inch, top: Some("fursuit".into()), pads: some("hips"), hands: some(hands), feet: some(feet), ..Default::default() });
                 // (with all there is to see)
                 let p = &mut h.app.st.paws;
-                (p.hands.right, p.feet.right) = (Some(p.hands.colors()), Some(p.feet.colors()));
+                (p.hands.right, p.feet.right) = (Some(Default::default()), Some(p.feet.colors()));
                 h.app.on_feet = false;
                 for tab in ["Outfit", "Colors", "Padding", "Tail", "Paws", "Filling", "Check", "Export"].into_iter().filter(|t| *t != "Paws" || h.app.st.paws.hands.on || h.app.st.paws.feet.on).collect::<Vec<_>>() {
                     tab_texts_fit(&mut h, tab, hands);
@@ -2385,7 +2384,8 @@ fn sends_garment_and_filling_with_names_that_stay() {
     };
     let suit = State::from_args(&args("fursuit", Some("dragon"), None, false, "foam"));
     let mut bigger = suit.clone();
-    (bigger.m.height, bigger.m.bust, bigger.suit.color) = (bigger.m.height + 5.0, bigger.m.bust + 4.0, [0.8, 0.2, 0.1]);
+    (bigger.m.height, bigger.m.bust) = (bigger.m.height + 5.0, bigger.m.bust + 4.0);
+    bigger.furs.get_mut(MAIN).unwrap().color = [0.8, 0.2, 0.1];
     let mut plain = suit.clone();
     plain.tail.style = TailStyle::None;
     let (shirt, shirt_m) = (State::from_args(&args("tshirt", None, Some("trousers"), false, "foam")), State::from_args(&args("tshirt", None, Some("trousers"), true, "foam")));

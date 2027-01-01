@@ -48,8 +48,8 @@ follows when a measurement or an option changes, and every piece is ready to cut
   sewn in or on a belt.
 - **Padding**: chest, shoulders, back, arms, belly, hips, seat and digitigrade legs, to 3D print or to
   cut from sheet foam.
-- **Colors and fur**: belly, arm and leg markings, a tip and rings for the tail, pile length, and a
-  fur preview.
+- **Fur palette**: every fur once, with its color, pile and the meters to buy. Body, belly, markings,
+  tail and paws are cut from it by themselves, and you can pick another fur for any part.
 - **Results**: pattern pieces as PDF or SVG, 3D models as OBJ or STL, a worksheet, or straight to
   Ferret Pattern.
 
@@ -177,9 +177,17 @@ editing follow Blender's habits, so it should feel familiar if you model there.
 
 **Avatar ▸ From measurements…** opens Ferret Fit in its own window. Type a client's measurements,
 dress the avatar, and send the outfit from the **Export** tab (**Send to Ferret Pattern…**). The
-garment and its filling come in as 3D models, cut into named pieces that lie on new fabrics with
-the colors they have in Ferret Fit. Parts of the filling that are made to be 3D printed come as
-3D shapes only.
+garment and its filling come in as 3D models, cut into named pieces: one fabric for each fur of the
+palette, with all its pieces on it. Parts of the filling that are made to be 3D printed come as 3D
+shapes only.
+
+The **fur palette** is at the top of the **Colors** tab. Each fur has a name, a color and a pile (0 =
+a smooth fabric), and says what is cut from it and how much to buy. Every part has its usual fur: the
+tail and the cuffs are as the body, a paw is as the markings above it, toes are as the belly, and the
+tip of a tail is as the belly or the markings. Change a fur, and all that is cut from it follows. To cut a part from something else,
+click its fur, on the **Colors**, **Tail** or **Paws** tab, and pick another one or make a **New fur**.
+Two furs with the same color and pile count as one. A project that has a fabric of that color already
+gets the pieces on that one, around what lies there.
 
 **Hand paws**, **feet paws**, a **tail** and **padding** are ticked on the **Outfit** tab. Each has a
 tab of its own while it is on. What you take off or change for another style comes back the way you

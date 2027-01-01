@@ -165,7 +165,7 @@ impl App {
                 self.open_avatar(Some(f));
             }
         }
-        ui.label(egui::RichText::new("The garment and its filling come in 3D and as cut\npieces, each color on a fabric of its own").small().weak());
+        ui.label(egui::RichText::new("The garment and its filling come in 3D and as cut\npieces, one fabric for each fur").small().weak());
     }
 
     /// Open the Ferret Fit window or bring it to the front, with a garment to change.
@@ -393,7 +393,7 @@ impl App {
 
         // ---- fabrics
         let old_fabrics = self.fabrics.clone();
-        let (fab, spare) = self.merge_fabrics(&a.p.fabrics, was.as_deref());
+        let (fab, spare, joined) = self.merge_fabrics(&a.p.fabrics, &a.fit, was.as_deref());
         self.islands = kept.iter().chain(&scans).cloned().collect();
         self.refresh_canvases();
         kept = std::mem::take(&mut self.islands);
@@ -433,7 +433,11 @@ impl App {
         // ---- what was changed on the pieces
         if let (Some(f), Some(w)) = (was.as_ref(), way.as_ref()) {
             let gone: Vec<Gone> = gone.into_iter().map(|isl| Gone { k: on[old_poly_base[old_mesh.tri_poly[isl.tris[0]]]], at: lies_at(&isl, &old_canvases), isl }).collect();
-            self.merge_pieces(&gone, &old_mesh, &old_fabrics, f, &a.fit, w, first);
+            self.merge_pieces(&gone, &old_mesh, &old_fabrics, f, &a.fit, w, first, &joined);
+        } else if !joined.is_empty() {
+            // around what lies on that fabric already
+            let fresh: Vec<bool> = self.islands.iter().map(|i| joined.contains(&i.fabric) && i.tris.first().is_some_and(|&t| self.cs.poly_base[self.mesh.tri_poly[t]] >= first)).collect();
+            self.canvases = pattern::pack(&mut self.islands, &self.fabric, &mut self.fabrics, &self.canvases, Some(&fresh));
         }
         self.drop_fabrics(&spare, was.as_deref());
         self.after_islands_changed();
@@ -461,22 +465,36 @@ impl App {
     }
 
     /// Put the fabrics of a new version into the list: what was not changed here follows it.
-    /// Returns the place of each one in the list, and the fabrics that had been taken out here.
-    fn merge_fabrics(&mut self, new: &[Fabric], was: Option<&Fit>) -> (Vec<usize>, Vec<String>) {
-        let mut spare = Vec::new();
-        let base = |key: &str| was.and_then(|f| f.fabrics.iter().find(|b| b.fit == key));
+    /// Returns the place of each one in the list, the fabrics that had been taken out here, and
+    /// the places of fabrics made here that are used for it too.
+    fn merge_fabrics(&mut self, new: &[Fabric], now: &Fit, was: Option<&Fit>) -> (Vec<usize>, Vec<String>, Vec<usize>) {
+        let (mut spare, mut joined) = (Vec::new(), Vec::new());
+        let before = followed(new, now, was);
+        let plain = Fabric::new("Main fabric", PALETTE[11], 1.0);
         let place = new
             .iter()
-            .map(|n| {
-                let Some(k) = self.fabrics.iter().position(|f| !f.fit.is_empty() && f.fit == n.fit) else {
-                    if base(&n.fit).is_some() {
+            .zip(before)
+            .map(|(n, base)| {
+                let key = base.map_or(&n.fit, |b| &b.fit);
+                let Some(k) = self.fabrics.iter().position(|f| !f.fit.is_empty() && (f.fit == n.fit || f.fit == *key)) else {
+                    if base.is_some() {
                         spare.push(n.fit.clone());
+                    } else if let Some(k) = self.fabrics.iter().position(|f| f.is_same_cloth(n) && *f != plain) {
+                        // the same color is here already: that is the fabric to cut it from
+                        let f = &mut self.fabrics[k];
+                        f.fit = n.fit.clone();
+                        if f.pile.length == 0.0 {
+                            f.pile = n.pile;
+                        }
+                        joined.push(k);
+                        return k;
                     }
                     self.fabrics.push(n.clone());
                     return self.fabrics.len() - 1;
                 };
                 let f = &mut self.fabrics[k];
-                let Some(b) = base(&n.fit) else { return k };
+                f.fit = n.fit.clone();
+                let Some(b) = base else { return k };
                 if f.name == b.name {
                     f.name = n.name.clone();
                 }
@@ -500,7 +518,7 @@ impl App {
                 k
             })
             .collect();
-        (place, spare)
+        (place, spare, joined)
     }
 
     /// Take out fabrics nothing is cut from: the ones that had been taken out here before, the
@@ -594,7 +612,8 @@ impl App {
 
     /// Put on the new pieces what was changed on the ones they replace: name, fabric, side,
     /// grain, and the place on the fabric. `first`: the polygons of the model before them.
-    fn merge_pieces(&mut self, gone: &[Gone], old_mesh: &Mesh, old_fabrics: &[Fabric], was: &Fit, new: &Fit, way: &Way, first: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn merge_pieces(&mut self, gone: &[Gone], old_mesh: &Mesh, old_fabrics: &[Fabric], was: &Fit, new: &Fit, way: &Way, first: usize, joined: &[usize]) {
         let is_new = |app: &App, i: usize| -> Option<usize> {
             let t = *app.islands[i].tris.first()?;
             new.piece_of(app.cs.poly_base[app.mesh.tri_poly[t]].checked_sub(first)?)
@@ -617,7 +636,13 @@ impl App {
         let (parts_old, parts_new) = (count(&mut gone.iter().map(|g| g.k)), count(&mut piece.iter().copied()));
 
         // a fabric whose pieces are as they came is laid out as Ferret Fit has it now
-        let mut touched = vec![false; self.fabrics.len()];
+        let mut touched: Vec<bool> = (0..self.fabrics.len()).map(|k| joined.contains(&k)).collect();
+        // fabrics that became part of another one, but were changed here: they stay
+        let stays: Vec<bool> = old_fabrics
+            .iter()
+            .zip(&self.fabrics)
+            .map(|(o, f)| f.fit == o.fit && new.fabrics.iter().all(|n| n.fit != f.fit) && was.fabrics.iter().any(|b| b.fit == o.fit && (&b.name, b.color) != (&o.name, o.color)))
+            .collect();
         let old_lies: Vec<Option<&Lies>> = gone.iter().map(|g| g.k.filter(|k| parts_old[k] == 1).and_then(|k| was.pieces[k].lies.as_ref())).collect();
         for (g, l) in gone.iter().zip(&old_lies) {
             let as_it_came = l.is_some_and(|l| near(g.at, l.at, 0.05) && same_angle(g.isl.angle, l.angle) && g.isl.mirror == l.mirror) && !g.isl.pin;
@@ -646,7 +671,7 @@ impl App {
             if l.is_none_or(|l| g.name != l.name) {
                 n.name = if lead { g.name.clone() } else { String::new() };
             }
-            if l.is_none_or(|l| old_fabrics.get(g.fabric).is_none_or(|f| f.fit != l.fabric)) {
+            if l.is_none_or(|l| old_fabrics.get(g.fabric).is_none_or(|f| f.fit != l.fabric)) || stays.get(g.fabric) == Some(&true) {
                 n.fabric = g.fabric;
             }
             let flipped = l.is_some_and(|l| l.mirror != g.mirror);
@@ -749,6 +774,26 @@ impl App {
         let d = g.dir.filter(|o| ((d - o + 180.0).rem_euclid(360.0) - 180.0).abs() < 0.05).unwrap_or(d);
         Some((d, run, to))
     }
+}
+
+/// For each new fabric the one of the version before that it goes on from. That is the one with its
+/// key; but Ferret Fit had no fur palette once, and sent a fabric for every part. A fur goes on
+/// from the one that most of its pieces were cut from.
+fn followed<'a>(new: &[Fabric], now: &Fit, was: Option<&'a Fit>) -> Vec<Option<&'a Fabric>> {
+    let Some(was) = was else { return vec![None; new.len()] };
+    let on: HashMap<&str, &str> = now.pieces.iter().filter_map(|p| Some((p.key.as_str(), p.lies.as_ref()?.fabric.as_str()))).collect();
+    let mut taken: Vec<&str> = Vec::new();
+    new.iter()
+        .map(|n| {
+            if let Some(b) = was.fabrics.iter().find(|b| b.fit == n.fit) {
+                return Some(b);
+            }
+            let from = |b: &Fabric| was.pieces.iter().filter(|p| p.lies.as_ref().is_some_and(|l| l.fabric == b.fit) && on.get(p.key.as_str()) == Some(&n.fit.as_str())).map(|p| p.count).sum::<usize>();
+            let b = was.fabrics.iter().filter(|b| fit::is_fur(&n.fit) && !fit::is_fur(&b.fit) && !taken.contains(&b.fit.as_str()) && new.iter().all(|n| n.fit != b.fit)).map(|b| (from(b), b)).filter(|b| b.0 > 0).reduce(|a, b| if b.0 > a.0 { b } else { a })?.1;
+            taken.push(&b.fit);
+            Some(b)
+        })
+        .collect()
 }
 
 /// A piece of the version before.

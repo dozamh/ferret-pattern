@@ -57,6 +57,11 @@ pub struct Lies {
     pub at: V2,
 }
 
+/// Whether a fabric is one of the fur palette of Ferret Fit.
+pub fn is_fur(key: &str) -> bool {
+    key.starts_with("fur/")
+}
+
 /// Whether a piece or a fabric is part of the filling, not of the garment.
 pub fn is_filling(key: &str) -> bool {
     key.starts_with("filling/")

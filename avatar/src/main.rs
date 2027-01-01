@@ -18,6 +18,7 @@ mod link;
 mod marks;
 mod measure;
 mod nest;
+mod palette;
 mod panels;
 mod paws;
 mod pdf;

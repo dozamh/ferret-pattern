@@ -11,6 +11,7 @@ use crate::garment::*;
 use crate::geom::*;
 use crate::legs::{LegFoam, LegPads, Part};
 use crate::measure::BodyBase;
+use crate::palette::Pick;
 use crate::tail::{self, TailParams, TailStyle};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -273,12 +274,12 @@ pub struct SuitParams {
     pub socks: bool,
     /// Height of the leg marking (share of the leg).
     pub sock_len: f32,
-    pub pile: f32,
-    pub color: [f32; 3],
-    pub belly_color: [f32; 3],
+    /// From the fur palette.
+    pub color: Pick,
+    pub belly_color: Pick,
     /// the lower arms, and the lower legs
-    pub mark_color: [f32; 3],
-    pub sock_color: [f32; 3],
+    pub mark_color: Pick,
+    pub sock_color: Pick,
 }
 
 impl Default for SuitParams {
@@ -319,11 +320,10 @@ impl SuitParams {
             glove_len: 0.42,
             socks: false,
             sock_len: 0.40,
-            pile: 0.0,
-            color: [0.20, 0.42, 0.50],
-            belly_color: [0.90, 0.86, 0.78],
-            mark_color: [0.16, 0.15, 0.17],
-            sock_color: [0.16, 0.15, 0.17],
+            color: Pick::default(),
+            belly_color: Pick::default(),
+            mark_color: Pick::default(),
+            sock_color: Pick::default(),
         };
         if style == TopStyle::Fursuit {
             SuitParams {
@@ -335,8 +335,6 @@ impl SuitParams {
                 belly: true,
                 gloves: true,
                 socks: true,
-                pile: 3.0,
-                color: [0.80, 0.42, 0.16],
                 ..base
             }
         } else {
@@ -1157,7 +1155,7 @@ pub fn build_suit(form: &Form, style: TopStyle, s: &SuitParams, t: &TailParams) 
     }
     let name = if body { style.label().to_string() } else { format!("{} {}", if style == TopStyle::Fursuit { "Fursuit" } else { "Spandex" }, s.covers.label().to_lowercase()) };
     let mut g = Garment { name, panels: vec![], seams: vec![], edges: vec![], fabrics: vec![], marks: vec![] };
-    g.fabrics.push(Fabric { name: if s.pile > 0.0 { "Main fur" } else { "Main fabric" }.into(), color: s.color, pile: s.pile, sheet: 0.0 });
+    g.fabrics.push(Fabric::of("Main", s.color));
     g.panels = left.clone();
     g.panels.extend(left.iter().map(|p| p.mirrored(p.name.replace(" L", " R"))));
     // where front, back and sleeve of the left (0) and right (1) side are
@@ -1243,8 +1241,8 @@ pub fn build_suit(form: &Form, style: TopStyle, s: &SuitParams, t: &TailParams) 
     g.orient(b);
 
     // --- markings: cut along the net's own lines, so the new seams are smooth ---
-    let fabric = |g: &mut Garment, name: &str, color: [f32; 3]| -> usize {
-        g.fabrics.push(Fabric { name: name.into(), color, pile: s.pile, sheet: 0.0 });
+    let fabric = |g: &mut Garment, name: &str, fur: Pick| -> usize {
+        g.fabrics.push(Fabric::of(name, fur));
         g.fabrics.len() - 1
     };
     let sock_end = s.marks_end(b);

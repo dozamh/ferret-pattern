@@ -264,9 +264,24 @@ pub fn length_box(ui: &mut egui::Ui, inch: bool, v: &mut f32, range: RangeInclus
     ui.add(d.custom_formatter(move |v, _| if inch { format!("{:.2} in", v / 2.54) } else { format!("{v:.1} cm") }).custom_parser(move |t| parse_length(t, inch)))
 }
 
+/// Number box for the pile of a fur.
+pub fn pile_box(ui: &mut egui::Ui, inch: bool, v: &mut f32) -> egui::Response {
+    let d = egui::DragValue::new(v).range(0.0..=12.0).speed(0.05);
+    ui.add(d.custom_formatter(move |v, _| if v < 0.05 { "no pile".into() } else { len_text(v as f32, inch) }).custom_parser(move |t| parse_length(t, inch).or(t.trim().starts_with("no").then_some(0.0))))
+        .on_hover_text("Length of the pile. 0 = no fur, a smooth fabric")
+}
+
 /// A length in the user's unit.
 pub fn len_text(cm: f32, inch: bool) -> String {
     if inch { format!("{:.1} in", cm / 2.54) } else { format!("{cm:.1} cm") }
+}
+
+/// A little square in a color.
+pub fn swatch(ui: &mut egui::Ui, c: [f32; 3], sense: egui::Sense) -> egui::Response {
+    let (r, hit) = ui.allocate_exact_size(Vec2::splat(16.0), sense);
+    let c = c.map(|v| (v * 255.0).round() as u8);
+    ui.painter().rect(r, 3.0, Color32::from_rgb(c[0], c[1], c[2]), Stroke::new(1.0, EDGE), egui::StrokeKind::Inside);
+    hit
 }
 
 pub fn color_button(ui: &mut egui::Ui, c: &mut [f32; 3]) -> bool {

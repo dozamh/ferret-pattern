@@ -6,12 +6,13 @@ use crate::export::{self, Group, Item, Units};
 use crate::fmt_name;
 use crate::garment::*;
 use crate::measure::{BodyBase, FIELDS, Measurements, SIZES};
+use crate::palette::{InUse, Palette, Pick};
 use crate::paws::{self, CLAW_LONG, Claws, FeetPaws, FootStyle, HandPaws, HandStyle, Sole, Worn};
 use crate::project::{ROLL, Sheet, Yardage};
 use crate::sheets::Paper;
 use crate::suit::{Chest, Closure, Cover, HOCK_HIGH, HOCK_OUT, LegSeams, Make, PadField, PadGroup, Pads, SuitParams, neck_room};
 use crate::tail::{TailParams, TailStyle, widest_belt};
-use crate::theme::{self, CARD_ON, GOOD, Kind, WARN, card, color_button, fold_group, group, len_text, length_box, note, part, pills, row, slide, slider, switch_group, switch_row};
+use crate::theme::{self, CARD_ON, GOOD, Kind, WARN, card, color_button, fold_group, group, len_text, length_box, note, part, pills, row, pile_box, slide, slider, switch_group, switch_row};
 use eframe::egui;
 use egui::{Color32, RichText, Vec2};
 
@@ -110,7 +111,7 @@ impl FitApp {
         ui.scope(|ui| {
             let mut tabs = vec![
                 (Tab::Outfit, "Outfit", "What the client wears, and how it fits"),
-                (Tab::Colors, "Colors", "Colors and markings, part by part"),
+                (Tab::Colors, "Colors", "The fur palette, markings, and what each part is cut from"),
                 (Tab::Padding, "Padding", "Shapes under the suit, and digitigrade legs"),
                 (Tab::Tail, "Tail", "Tail style and size"),
                 (Tab::Paws, "Paws", "Hand paws and feet paws: style, size, pads, claws and lining"),
@@ -238,12 +239,12 @@ impl FitApp {
             let mut padded = self.has_padding();
             egui::Grid::new("parts").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
                 if ui.checkbox(&mut hands, "Hand paws").on_hover_text("Paws or hooves for the hands, over the suit or sewn into it").changed() {
-                    self.st.put_on_hands(hands);
+                    self.st.paws.hands.on = hands;
                     self.on_feet = !hands;
                     self.status = if hands { "Hand paws on. Their style and size are on the Paws tab." } else { "Hand paws taken off. They come back as they were." }.into();
                 }
                 if ui.checkbox(&mut feet, "Feet paws").on_hover_text("Paws, hooves or socks for the feet, over the suit or sewn into it").changed() {
-                    self.st.put_on_feet(feet);
+                    self.st.paws.feet.on = feet;
                     self.on_feet = feet || !hands;
                     self.status = if feet { "Feet paws on. Their style and size are on the Paws tab." } else { "Feet paws taken off. They come back as they were." }.into();
                 }
@@ -283,7 +284,8 @@ impl FitApp {
         let opening = paws::hand_opening(&self.built);
         let tucked = self.st.m.hand_tucked;
         let mut near = None;
-        let p = &mut self.st.paws.hands;
+        let uses = self.st.in_use();
+        let (p, furs) = (&mut self.st.paws.hands, &mut self.st.furs);
         let hoof = p.hoofed();
         group(ui, "Hand paws", |ui| {
             row(ui, "Style", "", |ui| pills(ui, &mut p.style, &HandStyle::ALL.map(|s| (s, s.label(), if s == HandStyle::Four { "Ring and little finger share one finger of the paw" } else if s == HandStyle::Hooves { "Two hooves for two fingers each, and one for the thumb" } else { "" }))));
@@ -303,12 +305,9 @@ impl FitApp {
             if !sewn {
                 slide(ui, i, "Room", "Girth of the opening beyond the sleeve or arm that goes into it", &mut p.ease, 0.0..=5.0, Len);
                 slide(ui, i, "Cuff", "How far it goes up the arm from the wrist", &mut p.cuff, 1.0..=20.0, Len);
-                switch_row(ui, &mut p.own_cuff, "Own cuff", "The cuff is a piece of its own, for longer fur", |ui| {
-                    color_button(ui, &mut p.cuff_color);
+                switch_row(ui, &mut p.own_cuff, "Own cuff", "The cuff is a piece of its own, from another fur", |ui| {
+                    fur_pick(ui, i, furs, &uses, "hand cuffs", &mut p.cuff_color);
                 });
-                if p.own_cuff {
-                    slide(ui, i, "   Pile length", "", &mut p.cuff_pile, 0.0..=10.0, Len);
-                }
             }
             if let Some(o) = opening {
                 let more = paws::stretch(tucked, o);
@@ -320,33 +319,38 @@ impl FitApp {
         });
         let on = switch_group(ui, "Paw pads", "Pieces of their own, stuffed and sewn on", p.pads, |ui| {
             slide(ui, i, "Stuffing", "How far they stand out", &mut p.pad_stuff, 0.0..=1.5, Len);
-            row(ui, "Color", "", |ui| color_button(ui, &mut p.pad_color));
+            row(ui, "Cut from", "", |ui| fur_pick(ui, i, furs, &uses, "hand pads", &mut p.pad_color));
         });
         p.pads = on;
         if hoof {
             group(ui, "Hooves", |ui| {
                 row(ui, "Made of", "", |ui| pills(ui, &mut p.hard, &[(false, "Fabric", "Two pieces each, stuffed. Take cloth that stretches a little, like fleece or minky"), (true, "3D print", "Hard shells to glue into the fur")]));
-                row(ui, "Color", "", |ui| color_button(ui, &mut p.claw_color));
+                row(ui, if p.hard { "Color of" } else { "Cut from" }, "", |ui| fur_pick(ui, i, furs, &uses, "hand claws", &mut p.claw_color));
             });
         } else {
-            claw_box(ui, i, &mut p.claws, (&mut p.claw_len, &mut p.claw_tip), &mut p.claw_color);
+            claw_box(ui, i, &mut p.claws, (&mut p.claw_len, &mut p.claw_tip), |ui| fur_pick(ui, i, furs, &uses, "hand claws", &mut p.claw_color));
         }
         group(ui, "Fabric", |ui| {
-            row(ui, "Color", "", |ui| color_button(ui, &mut p.color));
-            slide(ui, i, "Pile length", "Short fur shows the shape of the fingers best", &mut p.pile, 0.0..=6.0, Len);
+            row(ui, "Fur", "Short fur shows the shape of the fingers best", |ui| fur_pick(ui, i, furs, &uses, "hand paws", &mut p.color));
             switch_row(ui, &mut p.lining, "Lining", "A glove of its own inside, so that the stuffing stays in its place", |ui| {
-                color_button(ui, &mut p.lining_color);
+                fur_pick(ui, i, furs, &uses, "hand lining", &mut p.lining_color);
             });
         });
         let had = &mut self.st.kept.right_hand;
-        let mut c = p.right.or(*had).unwrap_or(p.colors());
-        let on = other_colors(ui, p.right.is_some(), &mut [
-            (true, "Fur", &mut c.fur),
-            (p.own_cuff && !sewn, "Cuff", &mut c.cuff),
-            (p.pads, "Paw pads", &mut c.pads),
-            (hoof || p.has_claws(), if hoof { "Hooves" } else { "Claws" }, &mut c.claws),
-            (p.lining, "Lining", &mut c.lining),
-        ]);
+        let mut c = p.right.or(*had).unwrap_or_default();
+        let on = other_colors(ui, p.right.is_some(), |ui| {
+            for (on, label, what, pick) in [
+                (true, "Fur", "right hand paw", &mut c.fur),
+                (p.own_cuff && !sewn, "Cuff", "right hand cuff", &mut c.cuff),
+                (p.pads, "Paw pads", "right hand pads", &mut c.pads),
+                (hoof || p.has_claws(), if hoof { "Hooves" } else { "Claws" }, "right hand claws", &mut c.claws),
+                (p.lining, "Lining", "right hand lining", &mut c.lining),
+            ] {
+                if on {
+                    row(ui, label, "", |ui| fur_pick(ui, i, furs, &uses, what, pick));
+                }
+            }
+        });
         swap_right(&mut p.right, had, on, c);
         if ui.button("Reset the hand paws").on_hover_text("Style and colors stay").clicked() {
             let d = HandPaws::default();
@@ -367,7 +371,8 @@ impl FitApp {
         // where the left one goes over the middle, it stands in the right one
         let touch = self.built.garments.iter().flat_map(|g| &g.panels).filter(|q| paws::is_paw(&q.name) && !paws::is_hand(&q.name) && q.name.ends_with(" L")).any(|q| q.p.iter().any(|v| v.x < -0.3));
         let mut near = None;
-        let p = &mut self.st.paws.feet;
+        let uses = self.st.in_use();
+        let (p, furs) = (&mut self.st.paws.feet, &mut self.st.furs);
         group(ui, "Feet paws", |ui| {
             let mut style = p.style;
             if row(ui, "Style", "", |ui| choose(ui, "foot_style", 190.0, &mut style, &FootStyle::ALL.map(|s| (s, s.label())))) {
@@ -441,10 +446,10 @@ impl FitApp {
                 row(ui, "Color", "", |ui| color_button(ui, &mut p.sole_color));
             }
             if p.style == FootStyle::Sock {
-                row(ui, "Paw prints", "One under each toe and a big one under the ball of the foot", |ui| color_button(ui, &mut p.pad_color));
+                row(ui, "Paw prints", "One under each toe and a big one under the ball of the foot", |ui| fur_pick(ui, i, furs, &uses, "feet pads", &mut p.pad_color));
             } else if !p.hoofed() {
                 switch_row(ui, &mut p.pads, "Paw pads", "One under each toe and a big one under the ball of the foot", |ui| {
-                    color_button(ui, &mut p.pad_color);
+                    fur_pick(ui, i, furs, &uses, "feet pads", &mut p.pad_color);
                 });
             }
             if p.has_pads() {
@@ -456,32 +461,39 @@ impl FitApp {
         if p.hoofed() {
             group(ui, "Hooves", |ui| {
                 row(ui, "Made of", "", |ui| pills(ui, &mut p.hard, &[(false, "Fabric", "Pieces to sew, over foam"), (true, "3D print", "One hard shell for each foot. The fur is glued to its edge")]));
-                row(ui, "Color", "", |ui| color_button(ui, &mut p.hoof_color));
+                row(ui, if p.hard { "Color of" } else { "Cut from" }, "", |ui| fur_pick(ui, i, furs, &uses, "feet hooves", &mut p.hoof_color));
             });
         } else {
-            claw_box(ui, i, &mut p.claws, (&mut p.claw_len, &mut p.claw_tip), &mut p.claw_color);
+            claw_box(ui, i, &mut p.claws, (&mut p.claw_len, &mut p.claw_tip), |ui| fur_pick(ui, i, furs, &uses, "feet claws", &mut p.claw_color));
         }
         group(ui, "Fabric", |ui| {
-            row(ui, "Boot", "", |ui| color_button(ui, &mut p.color));
+            row(ui, "Boot", "", |ui| fur_pick(ui, i, furs, &uses, "feet paws", &mut p.color));
             if !p.hoofed() {
-                row(ui, if p.sole == Sole::Fur { "Toes and sole" } else { "Toes" }, "", |ui| color_button(ui, &mut p.toe_color));
+                row(ui, if p.sole == Sole::Fur { "Toes and sole" } else { "Toes" }, "", |ui| fur_pick(ui, i, furs, &uses, "toes", &mut p.toe_color));
             }
-            slide(ui, i, "Pile length", "", &mut p.pile, 0.0..=6.0, Len);
             switch_row(ui, &mut p.lining, "Lining", "A sock of its own inside, between the foot and the foam", |ui| {
-                color_button(ui, &mut p.lining_color);
+                fur_pick(ui, i, furs, &uses, "feet lining", &mut p.lining_color);
             });
         });
         let had = &mut self.st.kept.right_foot;
         let mut c = p.right.or(*had).unwrap_or(p.colors());
-        let on = other_colors(ui, p.right.is_some(), &mut [
-            (true, "Boot", &mut c.fur),
-            (!p.hoofed(), if p.sole == Sole::Fur { "Toes and sole" } else { "Toes" }, &mut c.toes),
-            (p.has_pads(), "Paw pads", &mut c.pads),
-            (p.hoofed(), "Hooves", &mut c.hoof),
-            (p.sole == Sole::Foam, "Foam sole", &mut c.sole),
-            (p.has_claws(), "Claws", &mut c.claws),
-            (p.lining, "Lining", &mut c.lining),
-        ]);
+        let on = other_colors(ui, p.right.is_some(), |ui| {
+            for (on, label, what, pick) in [
+                (true, "Boot", "right foot paw", &mut c.fur),
+                (!p.hoofed(), if p.sole == Sole::Fur { "Toes and sole" } else { "Toes" }, "right toes", &mut c.toes),
+                (p.has_pads(), "Paw pads", "right foot pads", &mut c.pads),
+                (p.hoofed(), "Hooves", "right foot hooves", &mut c.hoof),
+                (p.has_claws(), "Claws", "right foot claws", &mut c.claws),
+                (p.lining, "Lining", "right foot lining", &mut c.lining),
+            ] {
+                if on {
+                    row(ui, label, "", |ui| fur_pick(ui, i, furs, &uses, what, pick));
+                }
+            }
+            if p.sole == Sole::Foam {
+                row(ui, "Foam sole", "", |ui| color_button(ui, &mut c.sole));
+            }
+        });
         swap_right(&mut p.right, had, on, c);
         if p.has_filling() {
             note(ui, "The foam inside is made the way that is set on the Filling tab: as parts to print or as pieces of sheet foam.");
@@ -535,7 +547,6 @@ impl FitApp {
         let s = &mut self.st.suit;
         let covers = s.covers;
         group(ui, "Fabric and fit", |ui| {
-            slide(ui, i, "Pile length", "0 = no fur", &mut s.pile, 0.0..=10.0, Len);
             slide(ui, i, "Cut smaller", "Stretch fabrics are cut smaller than the body. Leave at 0 % for fur", &mut s.reduction, 0.0..=30.0, Percent);
             if covers.legs() {
                 slide(ui, i, "Ease, body", "Extra girth over the padding: room to move, and for the fur's backing", &mut s.ease_body, 0.0..=30.0, Len);
@@ -589,7 +600,6 @@ impl FitApp {
         if ui.button("Reset the fit").on_hover_text("This page back to the suit's starting values. Colors and padding stay").clicked() {
             let p = SuitParams::preset(self.st.top.style);
             self.st.suit = SuitParams {
-                pile: p.pile,
                 reduction: p.reduction,
                 ease_body: p.ease_body,
                 ease_limbs: p.ease_limbs,
@@ -608,35 +618,30 @@ impl FitApp {
         }
     }
 
-    /// Everything that has a color, a box for each part of the body.
+    /// The palette, and below it a box for each part of the outfit.
     fn tab_colors(&mut self, ui: &mut egui::Ui) {
         let i = self.inch;
-        if !self.st.top.style.is_suit() {
+        let suit = self.st.top.style.is_suit();
+        self.palette(ui);
+        if !suit {
             if self.st.top.style != TopStyle::None {
                 group(ui, "Top", |ui| row(ui, "Color", "", |ui| color_button(ui, &mut self.st.top.color)));
             }
             if self.st.bottom.style != BottomStyle::None {
                 group(ui, "Bottom", |ui| row(ui, "Color", "", |ui| color_button(ui, &mut self.st.bottom.color)));
             }
-            if self.st.top.style == TopStyle::None && self.st.bottom.style == BottomStyle::None {
-                note(ui, "Nothing to color yet. Pick a garment on the Outfit tab.");
-            }
         } else {
             let sewn = self.st.feet_sewn();
             // feet paws that are sewn on may go up over all of the leg markings
             let over = sewn && self.st.suit.socks && self.st.padded_suit().marks_end(&self.built.person.body).is_none();
-            let s = &mut self.st.suit;
+            let uses = self.st.in_use();
+            let (s, furs) = (&mut self.st.suit, &mut self.st.furs);
             let covers = s.covers;
-            let mut main = false;
             group(ui, "Body", |ui| {
-                if row(ui, "Main color", "The whole suit, wherever there are no markings", |ui| color_button(ui, &mut s.color)) {
-                    main = true;
-                }
+                row(ui, "Main color", "The whole suit, wherever there are no markings", |ui| fur_pick(ui, i, furs, &uses, "body", &mut s.color));
                 if covers.legs() {
                     let help = if covers.body() { "A front panel from the throat to the crotch" } else { "A front panel from the waistline to the crotch" };
-                    switch_row(ui, &mut s.belly, "Belly panel", help, |ui| {
-                        color_button(ui, &mut s.belly_color);
-                    });
+                    switch_row(ui, &mut s.belly, "Belly panel", help, |ui| fur_pick(ui, i, furs, &uses, "belly", &mut s.belly_color));
                     if s.belly {
                         slide(ui, i, "Belly width", "Share of the front", &mut s.belly_width, 0.15..=0.60, Share);
                     }
@@ -644,9 +649,7 @@ impl FitApp {
             });
             if covers.arms() {
                 group(ui, "Arms", |ui| {
-                    switch_row(ui, &mut s.gloves, "Arm markings", "A second color on the lower arms", |ui| {
-                        color_button(ui, &mut s.mark_color);
-                    });
+                    switch_row(ui, &mut s.gloves, "Arm markings", "A second color on the lower arms", |ui| fur_pick(ui, i, furs, &uses, "arm markings", &mut s.mark_color));
                     if s.gloves {
                         slide(ui, i, "Length", "Share of the sleeve, from the wrist up", &mut s.glove_len, 0.1..=0.9, Share);
                     }
@@ -658,23 +661,81 @@ impl FitApp {
                         note(ui, "This suit ends below the knee, so there are no leg markings.");
                         return;
                     }
-                    switch_row(ui, &mut s.socks, "Leg markings", "A second color on the lower legs", |ui| {
-                        color_button(ui, &mut s.sock_color);
-                    });
+                    switch_row(ui, &mut s.socks, "Leg markings", "A second color on the lower legs", |ui| fur_pick(ui, i, furs, &uses, "leg markings", &mut s.sock_color));
                     if s.socks {
                         slide(ui, i, "Height", "Share of the leg, from the ankle up", &mut s.sock_len, 0.1..=0.9, Share);
                     }
                     if over {
-                        note(ui, "The feet paws go up as high as these markings. Set them higher to see them, or color the paws on the Paws tab.");
+                        note(ui, "The feet paws go up as high as these markings. Set them higher to see them, or pick another fur for the boot below.");
                     }
                 });
             }
-            if main {
-                self.st.color_tail();
-            }
         }
-        if self.st.tail.style != TailStyle::None {
-            note(ui, "The tail's colors, rings and layers are on the Tail tab.");
+        let (tail, paws) = (self.st.tail.style != TailStyle::None, self.st.paws.hands.on || self.st.paws.feet.on);
+        if tail || paws {
+            note(ui, match (tail, paws) {
+                (true, true) => "What tail and paws are cut from is on their own tabs.",
+                (true, false) => "What the tail is cut from is on its own tab.",
+                _ => "What the paws are cut from is on their own tab.",
+            });
+        }
+    }
+
+    /// The fur palette: what each fur looks like, and what is cut from it.
+    fn palette(&mut self, ui: &mut egui::Ui) {
+        let i = self.inch;
+        let uses = self.st.in_use();
+        let plain = !self.st.top.style.is_suit() && (self.st.top.style != TopStyle::None || self.st.bottom.style != BottomStyle::None);
+        if uses.shown.is_empty() {
+            note(ui, if plain { "The fur palette shows up here with the first part that is made of fur." } else { "Nothing to color yet. Pick a garment on the Outfit tab." });
+            return;
+        }
+        let long = |m: f32| if i { format!("{:.2} yd", m / 0.9144) } else { format!("{m:.2} m") };
+        let need: Vec<(u32, String)> = self.built.yardage.iter().filter(|y| y.sheet == 0.0).filter_map(|y| Some((y.fur?, long(y.metres)))).collect();
+        let (mut gone, mut new) = (None, false);
+        let furs = &mut self.st.furs;
+        group(ui, "Fur palette", |ui| {
+            for &id in &uses.shown {
+                let twin = furs.first_like(id);
+                let twin = (twin != id).then(|| furs.get(twin).map(|f| f.label())).flatten();
+                let Some(f) = furs.get_mut(id) else { continue };
+                ui.horizontal(|ui| {
+                    color_button(ui, &mut f.color);
+                    // (its usual name makes way as soon as another one is typed)
+                    let field = ui.make_persistent_id(("fur name", id));
+                    let mut name = if ui.memory(|m| m.has_focus(field)) { f.name.clone() } else { f.label() };
+                    let r = ui.add(egui::TextEdit::singleline(&mut name).id(field).hint_text(f.usual_name()).desired_width(132.0));
+                    if r.on_hover_text("Its name, here and in Ferret Pattern").changed() {
+                        f.name = name;
+                    }
+                    pile_box(ui, i, &mut f.pile);
+                    if f.own() && ui.add(egui::Button::new("×").frame(false)).on_hover_text("Take it out. What is cut from it goes back to its usual fur").clicked() {
+                        gone = Some(id);
+                    }
+                });
+                let mut on = uses.from(id).join(", ");
+                if let Some(c) = on.get(..1).map(str::to_uppercase) {
+                    on.replace_range(..1, &c);
+                }
+                note(ui, match (twin, on.is_empty(), need.iter().find(|n| n.0 == id)) {
+                    (_, true, _) => "Not used yet".into(),
+                    (Some(t), ..) => format!("{on}. Looks like {t}, so it is the same fabric"),
+                    (None, _, Some(n)) => format!("{on}: {}", n.1),
+                    _ => on,
+                });
+                ui.add_space(3.0);
+            }
+            new = ui.button("+ Add a fur").on_hover_text("Then pick it for the parts that are cut from it").clicked();
+            note(ui, "Each fur is one fabric in Ferret Pattern, with all its pieces on it.");
+        });
+        if new {
+            let id = furs.add_new();
+            self.status = format!("{} is in the palette. Pick it for the parts that are cut from it.", furs.get(id).map_or(String::new(), |f| f.label()));
+        }
+        if let Some(id) = gone {
+            let name = furs.get(id).map_or(String::new(), |f| f.label());
+            furs.remove(id);
+            self.status = format!("{name} is out of the palette.");
         }
     }
 
@@ -821,7 +882,8 @@ impl FitApp {
         let i = self.inch;
         group(ui, "Tail", |ui| row(ui, "Style", "", |ui| self.tail_list(ui)));
         let suit = self.st.top.style.is_suit() && self.st.suit.covers.legs();
-        let t = &mut self.st.tail;
+        let uses = self.st.in_use();
+        let (t, furs) = (&mut self.st.tail, &mut self.st.furs);
         group(ui, "Worn", |ui| {
         if suit {
             pills(ui, &mut t.belt, &[(false, "Sewn into the suit", "The back pieces get an opening that fits the tail's base"), (true, "On a belt", "A tail of its own")]);
@@ -868,11 +930,11 @@ impl FitApp {
         slide(ui, i, "Curl", "How much of this style's own curve", &mut t.curl, 0.0..=1.6, Share);
         });
         group(ui, "Colors", |ui| {
-        row(ui, "Main", "", |ui| color_button(ui, &mut t.color));
+        row(ui, "Main", "", |ui| fur_pick(ui, i, furs, &uses, "tail", &mut t.color));
         row(ui, if shark { "Fin" } else { "Tip" }, "A color of its own", |ui| {
             ui.checkbox(&mut t.tip, "");
             if t.tip || t.stripes > 0 {
-                color_button(ui, &mut t.tip_color);
+                fur_pick(ui, i, furs, &uses, "tail tip", &mut t.tip_color);
             }
         });
         if t.tip && !shark {
@@ -887,11 +949,10 @@ impl FitApp {
         if t.layers > 0 {
             row(ui, "   Lie along", "", |ui| pills(ui, &mut t.layers_top, &[(false, "The underside", ""), (true, "The top", "")]));
             for (k, l) in t.layer[..t.layers as usize].iter_mut().enumerate() {
-                row(ui, &format!("   Layer {}", k + 1), if k == 0 { "Next to the main color" } else { "" }, |ui| color_button(ui, &mut l.color));
+                row(ui, &format!("   Layer {}", k + 1), if k == 0 { "Next to the main color" } else { "" }, |ui| fur_pick(ui, i, furs, &uses, ["tail layer 1", "tail layer 2", "tail layer 3"][k], &mut l.color));
                 slide(ui, i, "      Width", "Share of the girth", &mut l.width, 0.05..=0.85, Share);
             }
         }
-        slide(ui, i, "Pile length", "", &mut t.pile, 0.0..=12.0, Len);
         });
         if ui.button("Reset this tail").clicked() {
             *t = TailParams { belt: t.belt, empty: t.empty, color: t.color, ..TailParams::preset(t.style) };
@@ -1204,24 +1265,83 @@ fn swap_right<T>(right: &mut Option<T>, kept: &mut Option<T>, on: bool, colors: 
     }
 }
 
-/// The right paw's own colors; true while it has them.
-fn other_colors(ui: &mut egui::Ui, on: bool, rows: &mut [(bool, &str, &mut [f32; 3])]) -> bool {
-    switch_group(ui, "Right paw in other colors", "The colors above are then only for the left paw", on, |ui| {
-        for (_, label, color) in rows.iter_mut().filter(|r| r.0) {
-            row(ui, label, "", |ui| color_button(ui, color));
+/// What a new fur would be, while it is set up in the list of furs.
+#[derive(Clone, Copy, Default)]
+struct NewFur {
+    on: bool,
+    color: Color32,
+    pile: f32,
+}
+
+/// The fur a part is cut from, and the palette to pick another one from. `what`: the part.
+fn fur_pick(ui: &mut egui::Ui, inch: bool, furs: &mut Palette, uses: &InUse, what: &str, pick: &mut Pick) {
+    let usual = uses.usual(what);
+    let now = pick.0.filter(|&i| furs.get(i).is_some()).unwrap_or(usual);
+    let (name, color, pile) = furs.get(now).map_or(Default::default(), |f| (f.label(), f.color, f.pile));
+    let hit = ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let square = theme::swatch(ui, color, egui::Sense::click());
+        square | ui.add(egui::Button::new(format!("{name} ▾")).truncate())
+    });
+    let hit = hit.inner.on_hover_text("Cut it from another fur of the palette");
+    let id = ui.make_persistent_id(("fur", what));
+    if hit.clicked() {
+        ui.data_mut(|d| d.insert_temp(id, NewFur::default()));
+    }
+    egui::Popup::menu(&hit).id(id.with("list")).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let mut list = uses.shown.clone();
+        list.extend([usual, now].into_iter().filter(|i| !uses.shown.contains(i)));
+        list.dedup();
+        for f in list.iter().filter_map(|&i| furs.get(i)) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let text = if f.id == usual && list.len() > 1 { format!("{}  (usual)", f.label()) } else { f.label() };
+                if (theme::swatch(ui, f.color, egui::Sense::click()) | ui.selectable_label(f.id == now, text)).clicked() {
+                    // the usual one is followed, also when it becomes another one
+                    *pick = Pick((f.id != usual).then_some(f.id));
+                    ui.close();
+                }
+            });
         }
+        ui.separator();
+        let mut n: NewFur = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        if !n.on {
+            if ui.button("+ New fur…").clicked() {
+                let c = color.map(|v| (v * 255.0).round() as u8);
+                n = NewFur { on: true, color: Color32::from_rgb(c[0], c[1], c[2]), pile };
+            }
+        } else {
+            ui.spacing_mut().slider_width = 190.0;
+            egui::color_picker::color_picker_color32(ui, &mut n.color, egui::color_picker::Alpha::Opaque);
+            ui.horizontal(|ui| {
+                ui.label("Pile");
+                pile_box(ui, inch, &mut n.pile);
+                if ui.add(egui::Button::new("Add and use it").fill(CARD_ON)).clicked() {
+                    *pick = Pick(Some(furs.add([n.color.r(), n.color.g(), n.color.b()].map(|v| v as f32 / 255.0), n.pile)));
+                    ui.close();
+                }
+            });
+        }
+        ui.data_mut(|d| d.insert_temp(id, n));
+    });
+}
+
+/// The right paw's own colors; true while it has them.
+fn other_colors(ui: &mut egui::Ui, on: bool, rows: impl FnOnce(&mut egui::Ui)) -> bool {
+    switch_group(ui, "Right paw in other colors", "The colors above are then only for the left paw", on, |ui| {
+        rows(ui);
         note(ui, "The colors further up are those of the left paw.");
     })
 }
 
 /// `shape`: how long they are, and how pointed.
-fn claw_box(ui: &mut egui::Ui, inch: bool, claws: &mut Claws, shape: (&mut f32, &mut f32), color: &mut [f32; 3]) {
+fn claw_box(ui: &mut egui::Ui, inch: bool, claws: &mut Claws, shape: (&mut f32, &mut f32), color: impl FnOnce(&mut egui::Ui)) {
     group(ui, "Claws", |ui| {
         pills(ui, claws, &Claws::ALL.map(|c| (c, c.label(), ["", "Stuffed and sewn on by hand. Pointed ones are one piece each, blunt ones two", "On a round plate that stays inside, behind the fur, with holes to sew it on. The fur lies in the groove above it"][c as usize])));
         if *claws != Claws::None {
             slide(ui, inch, "Length", "From the fur to the tip", shape.0, CLAW_LONG, Len);
             slide(ui, inch, "Pointed", "0 % is blunt and round, 100 % as thin as a needle at its end", shape.1, 0.0..=1.0, Share);
-            row(ui, "Color", "", |ui| color_button(ui, color));
+            row(ui, if *claws == Claws::Print { "Color of" } else { "Cut from" }, "", color);
         }
     });
 }

@@ -7,6 +7,7 @@ use crate::field::*;
 use crate::flat;
 use crate::garment::*;
 use crate::geom::*;
+use crate::palette::Pick;
 use crate::suit::Form;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -110,7 +111,8 @@ impl TailStyle {
 /// A colour that runs along the tail.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
-    pub color: [f32; 3],
+    /// From the fur palette.
+    pub color: Pick,
     /// share of the girth
     pub width: f32,
 }
@@ -147,9 +149,8 @@ pub struct TailParams {
     pub cap: bool,
     pub loops: u32,
     pub belt_width: f32,
-    pub pile: f32,
-    pub color: [f32; 3],
-    pub tip_color: [f32; 3],
+    pub color: Pick,
+    pub tip_color: Pick,
 }
 
 impl Default for TailParams {
@@ -174,30 +175,28 @@ impl TailParams {
             tip_len: 0.25,
             stripes: 0,
             layers: 0,
-            layer: [Layer { color: [0.90, 0.86, 0.78], width: 0.40 }, Layer { color: [0.16, 0.15, 0.17], width: 0.20 }, Layer { color: [0.55, 0.52, 0.50], width: 0.15 }],
+            layer: [0.40, 0.20, 0.15].map(|width| Layer { color: Pick::default(), width }),
             layers_top: false,
             fin: 48.0,
             cap: true,
             loops: 1,
             belt_width: 4.0,
-            pile: 4.0,
-            color: [0.80, 0.42, 0.16],
-            tip_color: [0.90, 0.86, 0.78],
+            color: Pick::default(),
+            tip_color: Pick::default(),
         };
-        let dark = [0.16, 0.15, 0.17];
         match style {
-            TailStyle::Wolf => TailParams { tip: true, tip_color: dark, ..b },
+            TailStyle::Wolf => TailParams { tip: true, ..b },
             TailStyle::Fox => TailParams { length: 82.0, base_girth: 27.0, girth: 68.0, lift: -16.0, tip: true, tip_len: 0.28, ..b },
             TailStyle::Husky => TailParams { height: 1.0, length: 53.0, base_girth: 29.0, girth: 50.0, lift: -75.0, curl: 1.2, tip: true, tip_len: 0.3, ..b },
-            TailStyle::Cat => TailParams { length: 88.0, base_girth: 26.0, girth: 26.0, lift: -46.0, pile: 1.5, ..b },
-            TailStyle::Lion => TailParams { length: 84.0, base_girth: 24.0, girth: 40.0, lift: -46.0, tip: true, tip_len: 0.24, tip_color: [0.32, 0.18, 0.10], pile: 1.5, ..b },
-            TailStyle::Raccoon => TailParams { length: 64.0, girth: 50.0, stripes: 4, tip: true, tip_len: 0.16, tip_color: dark, ..b },
-            TailStyle::Skunk => TailParams { height: 2.5, length: 93.0, base_girth: 44.0, girth: 80.0, lift: 30.0, curl: 1.47, pile: 7.0, ..b },
-            TailStyle::Ferret => TailParams { length: 46.0, base_girth: 32.0, girth: 32.0, lift: -34.0, tip: true, tip_len: 0.4, tip_color: dark, pile: 2.5, ..b },
-            TailStyle::Bunny => TailParams { height: -2.0, length: 22.0, base_girth: 30.0, girth: 44.0, lift: -13.0, curl: 1.6, pile: 5.0, ..b },
+            TailStyle::Cat => TailParams { length: 88.0, base_girth: 26.0, girth: 26.0, lift: -46.0, ..b },
+            TailStyle::Lion => TailParams { length: 84.0, base_girth: 24.0, girth: 40.0, lift: -46.0, tip: true, tip_len: 0.24, ..b },
+            TailStyle::Raccoon => TailParams { length: 64.0, girth: 50.0, stripes: 4, tip: true, tip_len: 0.16, ..b },
+            TailStyle::Skunk => TailParams { height: 2.5, length: 93.0, base_girth: 44.0, girth: 80.0, lift: 30.0, curl: 1.47, ..b },
+            TailStyle::Ferret => TailParams { length: 46.0, base_girth: 32.0, girth: 32.0, lift: -34.0, tip: true, tip_len: 0.4, ..b },
+            TailStyle::Bunny => TailParams { height: -2.0, length: 22.0, base_girth: 30.0, girth: 44.0, lift: -13.0, curl: 1.6, ..b },
             TailStyle::Deer => TailParams { length: 26.0, base_girth: 30.0, girth: 44.0, lift: -14.0, tip: true, tip_len: 0.3, ..b },
-            TailStyle::Dragon => TailParams { length: 112.0, base_girth: 66.0, girth: 66.0, lift: -34.0, pile: 1.0, ..b },
-            TailStyle::Shark => TailParams { length: 78.0, base_girth: 56.0, girth: 56.0, lift: -24.0, pile: 0.0, ..b },
+            TailStyle::Dragon => TailParams { length: 112.0, base_girth: 66.0, girth: 66.0, lift: -34.0, ..b },
+            TailStyle::Shark => TailParams { length: 78.0, base_girth: 56.0, girth: 56.0, lift: -24.0, ..b },
             _ => b,
         }
     }
@@ -315,11 +314,11 @@ fn layer_cuts(t: &TailParams, cols: usize) -> Vec<(usize, f32)> {
     out
 }
 
-fn fabric_for(list: &mut Vec<Fabric>, name: &str, color: [f32; 3], pile: f32) -> usize {
-    if let Some(i) = list.iter().position(|f| f.color == color && (f.pile - pile).abs() < 0.05) {
+fn fabric_for(list: &mut Vec<Fabric>, name: &str, fur: Pick) -> usize {
+    if let Some(i) = list.iter().position(|f| f.fur == fur.0) {
         return i;
     }
-    list.push(Fabric { name: name.into(), color, pile, sheet: 0.0 });
+    list.push(Fabric::of(name, fur));
     list.len() - 1
 }
 
@@ -527,7 +526,7 @@ pub fn panels(form: &Form, t: &TailParams, base: &Base, rim: &[V3], fabrics: &mu
     let [top, bottom, hind] = net.edges();
     let Net { mut left, n, rows, body_rows, layers, .. } = net;
     let shark = t.style == TailStyle::Shark;
-    let body_fab = fabric_for(fabrics, "Tail", t.color, t.pile);
+    let body_fab = fabric_for(fabrics, "Tail", t.color);
     left.fabric = body_fab;
     let right = left.mirrored("Tail R");
 
@@ -554,7 +553,7 @@ pub fn panels(form: &Form, t: &TailParams, base: &Base, rim: &[V3], fabrics: &mu
     }
     let mut bands = vec![0u8; rows - 1];
     if !row_cuts.is_empty() {
-        let mark = fabric_for(fabrics, "Tail markings", t.tip_color, t.pile);
+        let mark = fabric_for(fabrics, "Tail markings", t.tip_color);
         for (i, &(r, m)) in row_cuts.iter().enumerate() {
             let last = i + 1 == row_cuts.len();
             let name = if m && last && tip { "Tail tip".to_string() } else if m { format!("Tail stripe {}", i / 2 + 1) } else { format!("Tail part {}", i / 2 + 2) };
@@ -564,7 +563,7 @@ pub fn panels(form: &Form, t: &TailParams, base: &Base, rim: &[V3], fabrics: &mu
     }
     // the fin is a flat piece; the bend at its root is cut into the seam
     if shark {
-        let fab = if t.tip { fabric_for(fabrics, "Tail markings", t.tip_color, t.pile) } else { body_fab };
+        let fab = if t.tip { fabric_for(fabrics, "Tail markings", t.tip_color) } else { body_fab };
         names.push(("Tail fin".into(), fab));
         bands[body_rows - 1..].fill(names.len() as u8 - 1);
     }
@@ -575,7 +574,7 @@ pub fn panels(form: &Form, t: &TailParams, base: &Base, rim: &[V3], fabrics: &mu
     for j in 0..layers.len() {
         // counted from the main colour outwards, and its columns
         let (l, from, to) = if t.layers_top { (layers.len() - 1 - j, if j == 0 { 0 } else { layers[j - 1].0 }, layers[j].0) } else { (j, layers[j].0, layers.get(j + 1).map_or(n - 1, |c| c.0)) };
-        let fab = fabric_for(fabrics, &format!("Tail layer {}", l + 1), t.layer[l].color, t.pile);
+        let fab = fabric_for(fabrics, &format!("Tail layer {}", l + 1), t.layer[l].color);
         for &b in &plain {
             let part = if b == 0 { String::new() } else { format!(" part {}", names[b as usize].0.rsplit(' ').next().unwrap_or("2")) };
             names.push((format!("Tail layer {}{part}", l + 1), fab));
@@ -809,7 +808,7 @@ pub fn build_belt_tail(form: &Form, t: &TailParams, off: f32) -> Garment {
     g.panels = vec![l, r];
     let whole: Vec<usize> = (0..n).collect();
     if t.cap {
-        g.fabrics.push(Fabric { name: "Canvas".into(), color: [0.44, 0.41, 0.36], pile: 0.0, sheet: 0.0 });
+        g.fabrics.push(Fabric::plain("Canvas", [0.44, 0.41, 0.36]));
         let canvas = g.fabrics.len() - 1;
         g.panels.push(Panel { name: "Tail cap".into(), fabric: canvas, ..disc(&rim, lean) });
         let right = disc_right(n);

@@ -10,6 +10,7 @@ use crate::garment::*;
 use crate::geom::*;
 use crate::legs::{LegPads, Part};
 use crate::measure::Measurements;
+use crate::palette::Pick;
 use crate::project::{Built, State};
 use crate::suit::{Form, HOCK_HIGH, HOCK_OUT, SuitParams};
 use serde::{Deserialize, Serialize};
@@ -124,26 +125,26 @@ pub struct HandPaws {
     pub lining: bool,
     /// Hooves printed as hard shells instead of sewn.
     pub hard: bool,
-    pub pile: f32,
-    pub cuff_pile: f32,
-    pub color: [f32; 3],
-    pub cuff_color: [f32; 3],
-    pub pad_color: [f32; 3],
-    pub claw_color: [f32; 3],
-    pub lining_color: [f32; 3],
+    /// From the fur palette.
+    pub color: Pick,
+    pub cuff_color: Pick,
+    pub pad_color: Pick,
+    pub claw_color: Pick,
+    pub lining_color: Pick,
     /// The right one has colors of its own, and those above are only for the left.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub right: Option<HandColors>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// Where nothing is picked it is as on the left paw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HandColors {
-    pub fur: [f32; 3],
-    pub cuff: [f32; 3],
-    pub pads: [f32; 3],
+    pub fur: Pick,
+    pub cuff: Pick,
+    pub pads: Pick,
     /// or hooves
-    pub claws: [f32; 3],
-    pub lining: [f32; 3],
+    pub claws: Pick,
+    pub lining: Pick,
 }
 
 const DARK: [f32; 3] = [0.13, 0.12, 0.13];
@@ -169,13 +170,11 @@ impl Default for HandPaws {
             ease: 0.5,
             lining: true,
             hard: false,
-            pile: 1.5,
-            cuff_pile: 3.0,
-            color: [0.55, 0.38, 0.24],
-            cuff_color: [0.93, 0.87, 0.77],
-            pad_color: [0.88, 0.55, 0.60],
-            claw_color: DARK,
-            lining_color: [0.30, 0.31, 0.34],
+            color: Pick::default(),
+            cuff_color: Pick::default(),
+            pad_color: Pick::default(),
+            claw_color: Pick::default(),
+            lining_color: Pick::default(),
             right: None,
         }
     }
@@ -214,29 +213,30 @@ pub struct FeetPaws {
     pub claw_tip: f32,
     pub lining: bool,
     pub hard: bool,
-    pub pile: f32,
-    pub color: [f32; 3],
-    pub toe_color: [f32; 3],
-    pub pad_color: [f32; 3],
-    pub hoof_color: [f32; 3],
+    /// From the fur palette; the sole is foam, with a color of its own.
+    pub color: Pick,
+    pub toe_color: Pick,
+    pub pad_color: Pick,
+    pub hoof_color: Pick,
     pub sole_color: [f32; 3],
-    pub claw_color: [f32; 3],
-    pub lining_color: [f32; 3],
+    pub claw_color: Pick,
+    pub lining_color: Pick,
     /// As on `HandPaws`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub right: Option<FootColors>,
 }
 
+/// As `HandColors`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FootColors {
-    pub fur: [f32; 3],
-    pub toes: [f32; 3],
-    pub pads: [f32; 3],
-    pub hoof: [f32; 3],
+    pub fur: Pick,
+    pub toes: Pick,
+    pub pads: Pick,
+    pub hoof: Pick,
     /// of foam
     pub sole: [f32; 3],
-    pub claws: [f32; 3],
-    pub lining: [f32; 3],
+    pub claws: Pick,
+    pub lining: Pick,
 }
 
 impl Default for FeetPaws {
@@ -264,14 +264,13 @@ impl Default for FeetPaws {
             claw_tip: 0.5,
             lining: true,
             hard: false,
-            pile: 1.5,
-            color: [0.55, 0.38, 0.24],
-            toe_color: [0.93, 0.87, 0.77],
-            pad_color: [0.88, 0.55, 0.60],
-            hoof_color: [0.27, 0.19, 0.15],
+            color: Pick::default(),
+            toe_color: Pick::default(),
+            pad_color: Pick::default(),
+            hoof_color: Pick::default(),
             sole_color: DARK,
-            claw_color: DARK,
-            lining_color: [0.30, 0.31, 0.34],
+            claw_color: Pick::default(),
+            lining_color: Pick::default(),
             right: None,
         }
     }
@@ -308,9 +307,10 @@ impl FeetPaws {
         let StyleShape { style, calf, stuff, groove, around, high, hock, hock_high, calf_fill, pad_stuff } = s;
         *self = FeetPaws { style, calf, stuff, groove, around, high, hock, hock_high, calf_fill, pad_stuff, ..self.clone() };
     }
-    /// Those of the left one.
+    /// The same as the left one.
     pub fn colors(&self) -> FootColors {
-        FootColors { fur: self.color, toes: self.toe_color, pads: self.pad_color, hoof: self.hoof_color, sole: self.sole_color, claws: self.claw_color, lining: self.lining_color }
+        let p = Pick::default();
+        FootColors { fur: p, toes: p, pads: p, hoof: p, sole: self.sole_color, claws: p, lining: p }
     }
     /// The usual shape of a style; colors, claws and the like stay.
     pub fn pick(&mut self, s: FootStyle) {
@@ -385,10 +385,6 @@ impl FeetPaws {
 const SOCK_WALL: f32 = 1.0;
 
 impl HandPaws {
-    /// Those of the left one.
-    pub fn colors(&self) -> HandColors {
-        HandColors { fur: self.color, cuff: self.cuff_color, pads: self.pad_color, claws: self.claw_color, lining: self.lining_color }
-    }
     pub fn hoofed(&self) -> bool {
         self.style == HandStyle::Hooves
     }
@@ -1215,16 +1211,19 @@ const HOOF_IN: u8 = 30;
 const PAD: u8 = 1;
 const CLAW: u8 = 40;
 
-/// Names and colors for one item. What each one is for shows in its name: `finish` makes those that
-/// are the same into one.
+/// The fabrics of one item. What each one is for shows in its name: `finish` makes those that are
+/// the same into one.
 struct Rolls {
     list: Vec<Fabric>,
 }
 
 impl Rolls {
-    fn get(&mut self, name: &str, color: [f32; 3], pile: f32, sheet: f32) -> usize {
-        self.list.iter().position(|f| f.name == name && f.color == color && (f.pile - pile).abs() < 0.05 && f.sheet == sheet).unwrap_or_else(|| {
-            self.list.push(Fabric { name: name.into(), color, pile, sheet });
+    fn get(&mut self, name: &str, fur: Pick) -> usize {
+        self.put(Fabric::of(name, fur))
+    }
+    fn put(&mut self, f: Fabric) -> usize {
+        self.list.iter().position(|q| *q == f).unwrap_or_else(|| {
+            self.list.push(f);
             self.list.len() - 1
         })
     }
@@ -1539,7 +1538,7 @@ pub struct Made {
     pub cloth: Option<Garment>,
     /// hard parts to print: claws and hooves
     pub hard: Vec<Solid>,
-    pub colors: Vec<[f32; 3]>,
+    pub colors: Vec<Pick>,
     /// for the cloth, and for the hand in it
     pub hinges: Option<[Hinges; 2]>,
 }
@@ -1579,12 +1578,15 @@ pub fn hands(form: &Form, p: &HandPaws, off: f32, cuff: Option<&Cuff>, draft: bo
     left.fabrics = rolls.list;
     left.name = "Hand paws".into();
     let right = p.right.map(|c| {
-        move |name: &str| match name {
-            "Cuff fur" => c.cuff,
-            "Paw pads" => c.pads,
-            "Claws" | "Hooves" => c.claws,
-            "Paw lining" => c.lining,
-            _ => c.fur,
+        move |f: &mut Fabric| {
+            f.fur = match f.name.as_str() {
+                "Cuff fur" => c.cuff,
+                "Paw pads" => c.pads,
+                "Claws" | "Hooves" => c.claws,
+                "Paw lining" => c.lining,
+                _ => c.fur,
+            }
+            .0;
         }
     });
     out.cloth = Some(finish(left, right));
@@ -1625,14 +1627,17 @@ fn sound(h: f32, draft: bool, out: &mut Made, mut make: impl FnMut(f32, f32, &mu
     unreachable!()
 }
 
-/// Both sides, and only the fabrics that are used, each of them once. `right` gives the color of a
-/// fabric on the right side, by its name, when that has colors of its own.
-fn finish(left: Garment, right: Option<impl Fn(&str) -> [f32; 3]>) -> Garment {
+/// Both sides, and only the fabrics that are used, each of them once. `right` changes a fabric into
+/// the one of the right side, when that has colors of its own.
+fn finish(left: Garment, right: Option<impl Fn(&mut Fabric)>) -> Garment {
     let mut g = left.both_sides();
-    if let Some(color) = right {
+    if let Some(change) = right {
         let n = g.fabrics.len();
-        let other: Vec<Fabric> = g.fabrics.iter().map(|f| Fabric { name: format!("{}, right", f.name), color: color(&f.name), ..f.clone() }).collect();
-        g.fabrics.extend(other);
+        for mut f in g.fabrics.clone() {
+            change(&mut f);
+            f.name += ", right";
+            g.fabrics.push(f);
+        }
         g.panels.iter_mut().filter(|p| p.name.ends_with(" R")).for_each(|p| p.fabric += n);
     }
     let mut list: Vec<Fabric> = Vec::new();
@@ -1644,7 +1649,7 @@ fn finish(left: Garment, right: Option<impl Fn(&str) -> [f32; 3]>) -> Garment {
             if !g.panels.iter().any(|p| p.fabric == k) {
                 return 0;
             }
-            list.iter().position(|q| q.color == f.color && (q.pile - f.pile).abs() < 0.05 && q.sheet == f.sheet).unwrap_or_else(|| {
+            list.iter().position(|q| (q.fur, q.color, q.sheet) == (f.fur, f.color, f.sheet)).unwrap_or_else(|| {
                 list.push(f.clone());
                 list.len() - 1
             })
@@ -1711,7 +1716,7 @@ fn hand_cover(s: &HandShape, p: &HandPaws, cuff: Option<&Cuff>, h: f32, rolls: &
     let mut extra: Vec<(Garment, usize)> = Vec::new();
     let mut tops: Vec<(u8, String)> = Vec::new();
     if outer && p.pads {
-        let cloth = rolls.get("Paw pads", p.pad_color, 0.0, 0.0);
+        let cloth = rolls.get("Paw pads", p.pad_color);
         let mut pads: Vec<(String, Shape)> = Vec::new();
         if !p.hoofed() {
             for (k, d) in s.digits.iter().enumerate() {
@@ -1744,7 +1749,7 @@ fn hand_cover(s: &HandShape, p: &HandPaws, cuff: Option<&Cuff>, h: f32, rolls: &
     }
     let colors = [p.claw_color, p.right.map_or(p.claw_color, |c| c.claws)];
     if outer && p.has_claws() {
-        let cloth = rolls.get("Claws", p.claw_color, 0.0, 0.0);
+        let cloth = rolls.get("Claws", p.claw_color);
         for (k, d) in s.digits.iter().enumerate() {
             let c = Claw::new(d, &skin, p.claw_len, p.claw_tip, 0.42, p.claws == Claws::Print);
             let name = format!("{} claw", big(&d.name));
@@ -1779,8 +1784,8 @@ fn hand_cover(s: &HandShape, p: &HandPaws, cuff: Option<&Cuff>, h: f32, rolls: &
             sh.reach(&rim, c);
         }
     }
-    let fur = if outer { rolls.get("Paw fur", p.color, p.pile, 0.0) } else { rolls.get("Paw lining", p.lining_color, 0.0, 0.0) };
-    let (cuff_fur, hoof_cloth) = if outer { (rolls.get("Cuff fur", p.cuff_color, p.cuff_pile, 0.0), rolls.get("Hooves", p.claw_color, 0.0, 0.0)) } else { (fur, fur) };
+    let fur = if outer { rolls.get("Paw fur", p.color) } else { rolls.get("Paw lining", p.lining_color) };
+    let (cuff_fur, hoof_cloth) = if outer { (rolls.get("Cuff fur", p.cuff_color), rolls.get("Hooves", p.claw_color)) } else { (fur, fur) };
     let pre = lining.unwrap_or("Paw");
     let digit = |on: u8, from: u8| s.digits[(on - from) as usize].name.clone();
     let piece = |on: u8| match on {
@@ -1866,7 +1871,7 @@ fn rim_len(s: &Shell, l: &[u32]) -> f32 {
 }
 
 /// `colors`: of the left and the right one.
-fn both(out: &mut Made, s: Solid, colors: [[f32; 3]; 2]) {
+fn both(out: &mut Made, s: Solid, colors: [Pick; 2]) {
     for ((sd, m), color) in [("L", false), ("R", true)].into_iter().zip(colors) {
         out.hard.push(s.side(&format!("{} {sd}", s.name), m));
         out.colors.push(color);
@@ -2308,14 +2313,20 @@ pub fn feet(form: &Form, p: &FeetPaws, off: f32, cuff: Option<&Cuff>, draft: boo
     left.fabrics = rolls.list;
     left.name = "Feet paws".into();
     let right = p.right.map(|c| {
-        move |name: &str| match name {
-            "Toe fur" => c.toes,
-            "Paw pads" | "Pad foam" => c.pads,
-            "Hooves" => c.hoof,
-            "Sole foam" => c.sole,
-            "Claws" => c.claws,
-            "Paw lining" => c.lining,
-            _ => c.fur,
+        move |f: &mut Fabric| {
+            f.fur = match f.name.as_str() {
+                "Sole foam" => {
+                    f.color = c.sole;
+                    return;
+                }
+                "Toe fur" => c.toes,
+                "Paw pads" | "Pad foam" => c.pads,
+                "Hooves" => c.hoof,
+                "Claws" => c.claws,
+                "Paw lining" => c.lining,
+                _ => c.fur,
+            }
+            .0;
         }
     });
     out.cloth = Some(finish(left, right));
@@ -2405,7 +2416,7 @@ fn foot_cover(s: &FootShape, p: &FeetPaws, cuff: Option<&Cuff>, h: f32, rolls: &
     let mut extra: Vec<(Garment, usize)> = Vec::new();
     let mut tops: Vec<(u8, String)> = Vec::new();
     if fur && p.sole == Sole::Fur && p.has_pads() {
-        let cloth = rolls.get("Paw pads", p.pad_color, 0.0, 0.0);
+        let cloth = rolls.get("Paw pads", p.pad_color);
         let uncut = sh.clone();
         for (k, (name, shape)) in sole_pads(s).iter().enumerate() {
             let t = PAD + k as u8;
@@ -2415,7 +2426,7 @@ fn foot_cover(s: &FootShape, p: &FeetPaws, cuff: Option<&Cuff>, h: f32, rolls: &
         }
     }
     if fur && p.has_claws() {
-        let cloth = rolls.get("Claws", p.claw_color, 0.0, 0.0);
+        let cloth = rolls.get("Claws", p.claw_color);
         for (k, d) in s.toes.iter().enumerate() {
             let c = Claw::new(d, &skin, p.claw_len, p.claw_tip, 0.60, p.claws == Claws::Print);
             let name = format!("Toe {} claw", d.name);
@@ -2442,17 +2453,17 @@ fn foot_cover(s: &FootShape, p: &FeetPaws, cuff: Option<&Cuff>, h: f32, rolls: &
             sh.reach(&rim, c);
         }
     }
-    let lining = if coat == Coat::Lining { rolls.get("Paw lining", p.lining_color, 0.0, 0.0) } else { 0 };
+    let lining = if coat == Coat::Lining { rolls.get("Paw lining", p.lining_color) } else { 0 };
     let [boot, toe, hooves, sole] = match coat {
         Coat::Lining => [lining; 4],
         Coat::Fur => [
-            rolls.get("Boot fur", p.color, p.pile, 0.0),
-            rolls.get("Toe fur", p.toe_color, p.pile, 0.0),
-            rolls.get("Hooves", p.hoof_color, 0.0, 0.0),
+            rolls.get("Boot fur", p.color),
+            rolls.get("Toe fur", p.toe_color),
+            rolls.get("Hooves", p.hoof_color),
             match (p.sole, p.hoofed()) {
-                (Sole::Foam, _) => rolls.get("Paw lining", p.lining_color, 0.0, 0.0),
-                (_, true) => rolls.get("Hooves", p.hoof_color, 0.0, 0.0),
-                _ => rolls.get("Toe fur", p.toe_color, p.pile, 0.0),
+                (Sole::Foam, _) => rolls.get("Paw lining", p.lining_color),
+                (_, true) => rolls.get("Hooves", p.hoof_color),
+                _ => rolls.get("Toe fur", p.toe_color),
             },
         ],
     };
@@ -2529,7 +2540,7 @@ fn sole_pads<'a>(s: &'a FootShape<'a>) -> Vec<(String, Shape<'a>)> {
 fn outsole(g: &Garment, s: &FootShape, p: &FeetPaws, rolls: &mut Rolls) -> Garment {
     let mut out = Garment { name: String::new(), panels: vec![], seams: vec![], edges: vec![], fabrics: vec![], marks: vec![] };
     let Some(sole) = g.panels.iter().find(|q| q.name == "Foot sole") else { return out };
-    let slab = rolls.get("Sole foam", p.sole_color, 0.0, p.thick);
+    let slab = rolls.put(Fabric { sheet: p.thick, ..Fabric::plain("Sole foam", p.sole_color) });
     let y = -s.floor - p.thick;
     let toes = s.b.foot_frame().1;
     let flat = |q: &V3| v3(q.x, y, q.z);
@@ -2541,7 +2552,7 @@ fn outsole(g: &Garment, s: &FootShape, p: &FeetPaws, rolls: &mut Rolls) -> Garme
     let mut tops = Vec::new();
     let mut extra = Vec::new();
     if p.has_pads() {
-        let thin = rolls.get("Pad foam", p.pad_color, 0.0, PLATE);
+        let thin = rolls.put(Fabric { sheet: PLATE, ..Fabric::of("Pad foam", p.pad_color) });
         let uncut = sh.clone();
         for (k, (name, shape)) in sole_pads(s).iter().enumerate() {
             let t = PAD + k as u8;
@@ -2718,7 +2729,7 @@ fn foot_foam(s: &FootShape, hoof: bool, calf: Option<f32>, h: f32) -> Garment {
     let flow = |_: V3| v3(0.0, -1.0, 0.0);
     let all = if hoof { "Foot foam hoof" } else { "Foot foam toes" };
     let mut g = sh.garment(&Names { piece: &piece, seam: &seam, open: &|_| String::new(), top: &|_| all.into(), flow: &flow });
-    let sheet = || vec![Fabric { name: "Foam sheet".into(), color: crate::project::FOAM, pile: 0.0, sheet: 0.0 }];
+    let sheet = || vec![Fabric::plain("Foam sheet", crate::project::FOAM)];
     g.fabrics = sheet();
     if !toes.is_empty() {
         let mut t = Shell::around(&cap, lo, hi, h);
@@ -2810,7 +2821,7 @@ pub struct Shod {
 #[derive(Default)]
 pub struct Dressed {
     pub hard: Vec<Solid>,
-    pub colors: Vec<[f32; 3]>,
+    pub colors: Vec<Pick>,
     pub feet: Option<Shod>,
     /// how the fingers of the left hand turn: those of the paw, and the client's own
     pub hinges: Option<[Hinges; 2]>,

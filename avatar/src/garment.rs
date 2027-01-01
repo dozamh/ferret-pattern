@@ -3,6 +3,7 @@
 use crate::body::{Body, Ring};
 use crate::field::{grad, hull, hull_len, split_quad};
 use crate::geom::*;
+use crate::palette::Pick;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -218,6 +219,19 @@ pub struct Fabric {
     pub pile: f32,
     /// Thickness of a sheet of foam in cm (0 = cloth): cut without seam allowance.
     pub sheet: f32,
+    /// Its number in the fur palette.
+    pub fur: Option<u32>,
+}
+
+impl Fabric {
+    /// Not from the palette: canvas, foam, or the cloth of everyday clothes.
+    pub fn plain(name: &str, color: [f32; 3]) -> Fabric {
+        Fabric { name: name.into(), color, pile: 0.0, sheet: 0.0, fur: None }
+    }
+    /// From the palette, which gives it its color later (see `Palette::dye`).
+    pub fn of(name: &str, pick: Pick) -> Fabric {
+        Fabric { fur: pick.0, ..Fabric::plain(name, [0.5; 3]) }
+    }
 }
 
 /// One pattern piece: a patch of quads (triangles repeat their last corner).
@@ -1043,7 +1057,7 @@ pub fn build_top(b: &Body, p: &TopParams) -> Option<Garment> {
     let h = HALF;
     let n3 = N_ARMHOLE;
 
-    let mut g = Garment { name: p.style.label().into(), panels: vec![front, back], seams: vec![], edges: vec![], fabrics: vec![Fabric { name: "Main fabric".into(), color: p.color, pile: 0.0, sheet: 0.0 }], marks: vec![] };
+    let mut g = Garment { name: p.style.label().into(), panels: vec![front, back], seams: vec![], edges: vec![], fabrics: vec![Fabric::plain("Main fabric", p.color)], marks: vec![] };
     let (f, bk) = (&g.panels[0], &g.panels[1]);
     let mut seams = Vec::new();
     let mut edges = vec![
@@ -1189,7 +1203,7 @@ fn build_skirt(b: &Body, p: &BottomParams) -> Garment {
         OpenEdge { name: "Waistline".into(), parts: vec![EdgeRef { panel: 0, idx: f.row(tr, 0, cols - 1) }, EdgeRef { panel: 1, idx: bk.row(tr, 0, cols - 1) }] },
         OpenEdge { name: "Hem".into(), parts: vec![EdgeRef { panel: 0, idx: f.row(0, 0, cols - 1) }, EdgeRef { panel: 1, idx: bk.row(0, 0, cols - 1) }] },
     ];
-    let mut g = Garment { name: "Skirt".into(), panels: vec![f, bk], seams, edges, fabrics: vec![Fabric { name: "Main fabric".into(), color: p.color, pile: 0.0, sheet: 0.0 }], marks: vec![] };
+    let mut g = Garment { name: "Skirt".into(), panels: vec![f, bk], seams, edges, fabrics: vec![Fabric::plain("Main fabric", p.color)], marks: vec![] };
     g.settle(b, true);
     g.orient(b);
     g
@@ -1260,7 +1274,7 @@ fn build_trousers(b: &Body, p: &BottomParams) -> Garment {
         OpenEdge { name: "Hem L".into(), parts: vec![EdgeRef { panel: 0, idx: fl.row(0, 0, c1) }, EdgeRef { panel: 1, idx: fl.row(0, 0, c1) }] },
         OpenEdge { name: "Hem R".into(), parts: vec![EdgeRef { panel: 2, idx: fl.row(0, 0, c1) }, EdgeRef { panel: 3, idx: fl.row(0, 0, c1) }] },
     ];
-    let mut g = Garment { name: p.style.label().into(), panels: vec![fl, bl, fr, br], seams, edges, fabrics: vec![Fabric { name: "Main fabric".into(), color: p.color, pile: 0.0, sheet: 0.0 }], marks: vec![] };
+    let mut g = Garment { name: p.style.label().into(), panels: vec![fl, bl, fr, br], seams, edges, fabrics: vec![Fabric::plain("Main fabric", p.color)], marks: vec![] };
     g.settle(b, false);
     g.orient(b);
     g

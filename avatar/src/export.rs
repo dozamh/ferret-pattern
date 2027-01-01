@@ -131,7 +131,7 @@ impl Item {
     /// Name, kind of file, and what it is good for.
     pub fn about(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Item::SendGarment => ("Garment", "SEND", "The outfit in 3D and all its pieces, cut and laid out, each color as a fabric of its own"),
+            Item::SendGarment => ("Garment", "SEND", "The outfit in 3D and all its pieces, cut and laid out: one fabric for each fur of the palette, with its pieces on it"),
             Item::SendFilling => ("Filling", "SEND", "The filling of padding, tail and feet paws in 3D, next to the garment. Foam sheets come with their flat pieces; parts to 3D print have none"),
             Item::Garment => ("Garment mesh", "OBJ", "The outfit in 3D, one group per piece, with its seams as lines"),
             Item::Seams => ("Seam list", "JSON", "Names, lengths and point numbers of all seams in the mesh, for other programs"),
@@ -634,10 +634,16 @@ fn ferret_project(b: Sheet, title: &str, sent: Option<Sent>) -> String {
         let _ = writeln!(s, "fab {} {} {}", hex(y.color), y.lay.allowance, y.name);
         if let (Some(t), Some(l)) = (&sent, y.pieces.first()) {
             let g = &b.garments[l.garment];
-            // (a fabric of the suit stays one of the suit when paws are cut from it too)
             let f = g.panels[l.panel].fabric;
-            let first = g.panels.iter().filter(|p| p.fabric == f).find(|p| part_of(t.roles[l.garment], &p.name) == t.roles[l.garment]).unwrap_or(&g.panels[l.panel]);
-            let _ = writeln!(s, "fabfit {}/{}", part_of(t.roles[l.garment], &first.name), g.fabrics.get(f).map_or("", |f| f.name.as_str()));
+            let _ = match y.fur.filter(|_| y.sheet == 0.0) {
+                // a fur keeps its number, whatever is cut from it and however it is called
+                Some(fur) => writeln!(s, "fabfit fur/{fur}"),
+                // (a fabric of the suit stays one of the suit when paws are cut from it too)
+                None => {
+                    let first = g.panels.iter().filter(|p| p.fabric == f).find(|p| part_of(t.roles[l.garment], &p.name) == t.roles[l.garment]).unwrap_or(&g.panels[l.panel]);
+                    writeln!(s, "fabfit {}/{}", part_of(t.roles[l.garment], &first.name), g.fabrics.get(f).map_or("", |f| f.name.as_str()))
+                }
+            };
         }
         let _ = writeln!(s, "fabcanvas 0 {ROLL} {length} 0 0 0 {ROLL} 100 3");
         let _ = writeln!(s, "fabextra {SELVAGE} 0 0 -1 -1 -1 -1");

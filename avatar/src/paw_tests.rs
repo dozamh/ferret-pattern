@@ -630,7 +630,10 @@ fn old_projects_have_their_paws_back() {
     let Opened::Project(s, _) = State::load(&f).unwrap() else { panic!("read as a client") };
     std::fs::remove_file(&f).unwrap();
     assert!(s.paws.hands.on && s.paws.feet.on);
-    assert_eq!((s.paws.hands.color, s.paws.feet.color, s.paws.hands.cuff_color), ([0.1, 0.4, 0.7], [0.1, 0.4, 0.7], [0.1, 0.4, 0.7]));
+    let uses = s.in_use();
+    for part in ["body", "hand paws", "feet paws", "hand cuffs"] {
+        assert_eq!(s.furs.get(uses.fur(part)).unwrap().color, [0.1, 0.4, 0.7], "{part}");
+    }
 }
 
 #[test]
@@ -1095,13 +1098,14 @@ fn a_right_paw_can_have_other_colors() {
     let same = build(&st, false, None);
     let mut two = st.clone();
     let (blue, red) = ([0.1, 0.2, 0.9], [0.9, 0.1, 0.1]);
-    two.paws.hands.right = Some(HandColors { fur: blue, ..st.paws.hands.colors() });
-    two.paws.feet.right = Some(FootColors { toes: red, ..st.paws.feet.colors() });
+    let mut add = |c| Pick(Some(two.furs.add(c, 3.0)));
+    (two.paws.hands.right, two.paws.feet.right) = (Some(HandColors { fur: add(blue), ..Default::default() }), Some(FootColors { toes: add(red), ..st.paws.feet.colors() }));
+    let left = st.furs.get(st.in_use().fur("hand paws")).unwrap().color;
     let other = build(&two, false, None);
     let color = |b: &Built, name: &str| b.garments.iter().find_map(|g| g.panels.iter().find(|p| p.name == name).map(|p| g.fabrics[p.fabric].color)).unwrap_or_else(|| panic!("no {name}"));
     for name in ["Paw palm", "Paw back"] {
-        assert_eq!((color(&other, &format!("{name} L")), color(&other, &format!("{name} R"))), (st.paws.hands.color, blue));
-        assert_eq!(color(&same, &format!("{name} R")), st.paws.hands.color);
+        assert_eq!((color(&other, &format!("{name} L")), color(&other, &format!("{name} R"))), (left, blue));
+        assert_eq!(color(&same, &format!("{name} R")), left);
     }
     let toes: Vec<_> = worn(&other, "Feet paws").panels.iter().filter(|p| worn(&other, "Feet paws").fabrics[p.fabric].color == red).map(|p| p.name.clone()).collect();
     assert!(!toes.is_empty() && toes.iter().all(|n| n.ends_with(" R")), "{toes:?}");
@@ -1112,6 +1116,6 @@ fn a_right_paw_can_have_other_colors() {
     assert_eq!((rolls(&other, "Hand paws"), rolls(&other, "Feet paws")), (rolls(&same, "Hand paws") + 1, rolls(&same, "Feet paws") + 1));
     // the same colors twice are the same cloth
     let mut twice = st.clone();
-    twice.paws.hands.right = Some(st.paws.hands.colors());
+    twice.paws.hands.right = Some(HandColors::default());
     assert_eq!(rolls(&build(&twice, false, None), "Hand paws"), rolls(&same, "Hand paws"));
 }

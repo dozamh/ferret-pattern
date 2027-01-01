@@ -190,8 +190,17 @@ struct Shirt {
     parts: [bool; 2],
     /// a line around the place of a badge on the front, that cuts nothing
     badge: bool,
+    furs: Furs,
 }
-const SHIRT: Shirt = Shirt { who: "Kit", n: 12, r: 20.0, color: [200, 60, 40], tail: true, parts: [true, true], badge: false };
+/// What the shirt is cut from: one cloth, or a fur as it was sent before there was a palette (the
+/// tail came with a fabric of its own) and as it is sent now.
+#[derive(Clone, Copy, PartialEq)]
+enum Furs {
+    No,
+    Parts,
+    Palette,
+}
+const SHIRT: Shirt = Shirt { who: "Kit", n: 12, r: 20.0, color: [200, 60, 40], tail: true, parts: [true, true], badge: false, furs: Furs::No };
 
 fn shirt(s: &Shirt) -> String {
     let (n, m) = (s.n, s.n + 3);
@@ -254,6 +263,15 @@ fn shirt(s: &Shirt) -> String {
     }
     a.fabrics = vec![Fabric::new("Jersey", s.color, 1.0), Fabric::new("Foam", [230, 200, 130], 0.0)];
     (a.fabrics[0].fit, a.fabrics[1].fit) = ("top/Jersey".into(), "filling/Foam".into());
+    if s.furs != Furs::No {
+        (a.fabrics[0].name, a.fabrics[0].fit) = ("Main fur".into(), if s.furs == Furs::Parts { "top/Main fur" } else { "fur/1" }.into());
+        a.fabrics[0].pile.length = 3.0;
+        if s.furs == Furs::Parts {
+            let mut f = Fabric::new("Tail", s.color, 1.0);
+            (f.fit, f.pile.length) = ("top/Tail".into(), 4.0);
+            a.fabrics.push(f);
+        }
+    }
     a.unfolded = true;
     a.recut(None);
     let mut text = String::new();
@@ -262,7 +280,7 @@ fn shirt(s: &Shirt) -> String {
         text += &format!("sentpiece {first} {k} {key}\n");
         let i = a.islands.iter().position(|i| a.mesh.tri_poly[i.tris[0]] >= first && a.mesh.tri_poly[i.tris[0]] < first + k).unwrap();
         a.islands[i].name = key.split_once('/').unwrap().1.into();
-        a.islands[i].fabric = key.starts_with("filling") as usize;
+        a.islands[i].fabric = if key.starts_with("tail") && s.furs == Furs::Parts { 2 } else { key.starts_with("filling") as usize };
         first += k;
     }
     assert_eq!(a.mesh.polys.len(), first);
@@ -306,6 +324,83 @@ fn a_garment_opens_with_its_own_fabrics() {
     assert!(b.islands.len() == 4 && by(&b, "Pad").fabric == 2 && b.overlaps.is_empty() && b.outside.is_empty());
     b.do_undo();
     assert!(b.islands.is_empty() && b.fabrics.len() == 2 && b.fit.is_none());
+}
+
+/// Ferret Fit once sent a fabric for every part, now one for every fur.
+#[test]
+fn fabrics_of_old_outfits_become_one_fur() {
+    let (old, new) = (Shirt { furs: Furs::Parts, ..SHIRT }, Shirt { furs: Furs::Palette, ..SHIRT });
+    let names = |a: &App| a.fabrics.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    // nothing changed here: it is as if it was opened
+    let mut a = app();
+    come(&mut a, &old);
+    assert_eq!(names(&a), ["Main fur", "Foam", "Tail"]);
+    come(&mut a, &new);
+    assert_eq!(names(&a), ["Main fur", "Foam"]);
+    assert_eq!((a.fabrics[0].fit.as_str(), by(&a, "Tail").fabric, by(&a, "Front").fabric), ("fur/1", 0, 0));
+    assert!(a.overlaps.is_empty() && a.outside.is_empty(), "{}", a.message);
+    // another color in the same go, and a name, an allowance, and a place from here
+    let mut b = app();
+    come(&mut b, &old);
+    (b.fabrics[0].name, b.fabrics[0].allowance) = ("Teal fox fur".into(), 2.0);
+    b.repack_all();
+    let f = index(&b, "Front");
+    b.islands[f].pin = true;
+    b.after_islands_changed();
+    let pinned = middle(by(&b, "Front"));
+    for color in [[10, 90, 200], [20, 80, 100]] {
+        come(&mut b, &Shirt { color, ..new });
+        assert_eq!(names(&b), ["Teal fox fur", "Foam"]);
+        assert_eq!((b.fabrics[0].color, b.fabrics[0].allowance, b.fabrics[0].pile.length), (color, 2.0, 3.0));
+        assert!(near(middle(by(&b, "Front")), pinned, 0.01) && by(&b, "Front").pin && by(&b, "Tail").fabric == 0);
+        assert!(b.overlaps.is_empty() && b.outside.is_empty(), "{}", b.message);
+    }
+    // a tail that was given another color here keeps its fabric
+    let mut c = app();
+    come(&mut c, &old);
+    (c.fabrics[2].name, c.fabrics[2].color) = ("White".into(), [250, 250, 250]);
+    for color in [new.color, [10, 90, 200]] {
+        come(&mut c, &Shirt { color, ..new });
+        assert_eq!((names(&c), by(&c, "Tail").fabric), (vec!["Main fur".into(), "Foam".into(), "White".into()], 2));
+        assert_eq!((c.fabrics[0].color, c.fabrics[2].color), (color, [250, 250, 250]));
+    }
+}
+
+/// A color that is in the project already does not come a second time.
+#[test]
+fn an_outfit_is_cut_from_the_fabric_of_its_color() {
+    let new = Shirt { furs: Furs::Palette, ..SHIRT };
+    let mut a = app();
+    let (m, seams) = mesh::sample(Sample::Beanie);
+    a.set_mesh(Arc::new(m), seams);
+    a.fabrics[0] = Fabric::new("Red fur from the shop", SHIRT.color, 1.5);
+    (a.fabrics[0].roll_width, a.fabrics[0].length) = (160.0, 400.0);
+    a.repack_all();
+    let before = layout(&a);
+    a.receive(Arrived::read(&shirt(&new)).unwrap());
+    let w = a.arrived.take().unwrap();
+    a.take_in(*w);
+    let names = |a: &App| a.fabrics.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&a), ["Red fur from the shop", "Foam"]);
+    let f = &a.fabrics[0];
+    assert_eq!((f.allowance, f.roll_width, f.pile.length, by(&a, "Front").fabric, by(&a, "Tail").fabric), (1.5, 160.0, 3.0, 0, 0));
+    // around what was there
+    assert!(a.overlaps.is_empty() && a.outside.is_empty(), "{}", a.message);
+    assert!(before.iter().all(|p| layout(&a).iter().any(|q| q.0 == p.0 && near(p.1, q.1, 0.01))));
+    // the next version goes on there
+    come(&mut a, &Shirt { r: 21.0, ..new });
+    assert!(names(&a) == ["Red fur from the shop", "Foam"] && by(&a, "Front").fabric == 0);
+    assert!(a.overlaps.is_empty() && a.outside.is_empty(), "{}", a.message);
+    // foam is not cloth, and a fur is not a smooth fabric
+    let (mut own, mut came) = (Fabric::new("Own", [1, 2, 3], 1.0), Fabric::new("Came", [1, 2, 3], 1.0));
+    came.fit = "fur/3".into();
+    assert!(own.is_same_cloth(&came));
+    own.pile.length = 2.0;
+    assert!(!own.is_same_cloth(&came));
+    came.pile.length = 3.0;
+    assert!(own.is_same_cloth(&came));
+    came.allowance = 0.0;
+    assert!(!own.is_same_cloth(&came));
 }
 
 #[test]
@@ -595,4 +690,38 @@ fn what_cannot_be_read_does_no_harm() {
     b.open_now(&f);
     std::fs::remove_file(&f).unwrap();
     assert!(b.fit.is_none() && b.islands.len() == 4, "{}", b.message);
+}
+
+/// Real outfits as the version before the palette sent them, brought up to date by this one.
+/// (Run alone, with FIT_SENDS=new folder and FIT_SENT=old folder.)
+#[test]
+fn real_outfits_from_before_the_palette() {
+    let (Some(old), Some(new)) = (std::env::var_os("FIT_SENT"), std::env::var_os("FIT_SENDS")) else { return };
+    for name in ["suit", "paws", "paws_five", "paws_hooves", "paws_sewn"] {
+        let read = |d: &std::ffi::OsString| Arrived::read(&std::fs::read_to_string(std::path::Path::new(d).join(format!("{name}.fpat"))).unwrap()).unwrap();
+        let mut a = app();
+        a.receive(read(&old));
+        state(&a, &format!("{name}, old"));
+        let pieces = a.islands.len();
+        let mut worked = app();
+        worked.receive(read(&old));
+        worked.fabrics[0].name = "Fox fur".into();
+        draw_on(&mut worked, "Front L", 6.0);
+        a.receive(read(&new));
+        state(&a, &format!("{name}, now"));
+        let mut b = app();
+        b.receive(read(&new));
+        let (mut x, mut y): (Vec<_>, Vec<_>) = (a.fabrics.iter().map(|f| (f.name.clone(), f.fit.clone(), f.color, f.length)).collect(), b.fabrics.iter().map(|f| (f.name.clone(), f.fit.clone(), f.color, f.length)).collect());
+        x.sort_by(|a, b| a.1.cmp(&b.1));
+        y.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(x, y, "{name}");
+        assert_eq!(a.islands.len(), pieces);
+        worked.receive(read(&new));
+        state(&worked, &format!("{name}, worked on"));
+        assert_eq!((worked.islands.len(), worked.fabrics[0].name.as_str(), worked.fabrics.len()), (pieces + 1, "Fox fur", b.fabrics.len()));
+        for a in [&a, &worked] {
+            let furs: Vec<_> = a.fabrics.iter().filter(|f| f.fit.starts_with("fur/")).map(|f| f.color).collect();
+            assert!(furs.iter().enumerate().all(|(k, c)| !furs[..k].contains(c)), "{name}: {furs:?}");
+        }
+    }
 }

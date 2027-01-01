@@ -147,6 +147,13 @@ pub struct Fabric {
 }
 
 impl Fabric {
+    /// Made here, and the same color as this one from Ferret Fit: no need for two of them. Foam
+    /// (cut without seam allowance) is not cloth, and a fur is not a smooth fabric; a fabric with
+    /// no pile set may be either.
+    pub fn is_same_cloth(&self, new: &Fabric) -> bool {
+        let cloth = self.kind != CanvasKind::Paper && self.allowance > 0.0 && new.allowance > 0.0 && !crate::fit::is_filling(&new.fit);
+        self.fit.is_empty() && self.color == new.color && cloth && (self.pile.length == 0.0 || new.pile.length > 0.0)
+    }
     pub fn new(name: &str, color: [u8; 3], allowance: f64) -> Fabric {
         Fabric {
             name: name.to_string(),

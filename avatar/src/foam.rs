@@ -1347,7 +1347,7 @@ pub fn build_padding(form: &Form, s: &SuitParams, core: Option<&Core>, feet: Opt
     }
     if s.filling.liner {
         let all: Vec<Pieces> = par_map(charts.len(), 1, |i| lining(&charts[i], form, s)).into_iter().flatten().collect();
-        out.liner = collect(all, None, "Liner", Fabric { name: "Liner".into(), color: LINER, pile: 0.0, sheet: 0.0 }, 0.0, Lay::CLOTH);
+        out.liner = collect(all, None, "Liner", Fabric::plain("Liner", LINER), 0.0, Lay::CLOTH);
     }
     if s.filling.make == Make::Print {
         if s.filling.liner {
@@ -1358,7 +1358,7 @@ pub fn build_padding(form: &Form, s: &SuitParams, core: Option<&Core>, feet: Opt
     let mut all: Vec<Pieces> = par_map(charts.len(), 1, |i| pieces(&charts[i], form, s)).into_iter().flatten().collect();
     all.extend(core.iter().flat_map(|c| tail_pieces(c, &s.filling)));
     all.extend(feet.and_then(|f| paws::fill_pieces(form, f, s.filling.sheet.clamp(0.3, 10.0))).map(|half| Pieces { joins: seam_lines(&half), half, pair: true }));
-    out.foam = collect(all, core, "Filling", Fabric { name: "Foam sheet".into(), color: FOAM, pile: 0.0, sheet: 0.0 }, s.filling.sheet, Lay::FOAM);
+    out.foam = collect(all, core, "Filling", Fabric::plain("Foam sheet", FOAM), s.filling.sheet, Lay::FOAM);
     out
 }
 
